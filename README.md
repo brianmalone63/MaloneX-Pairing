@@ -60,7 +60,8 @@ Health check: `GET /health` → `{"ok":true,...}`
 | `PORT` | `8000` | Server port (panels usually inject this) |
 | `MAX_CONCURRENT_PAIRINGS` | `5` | Live pairing sessions at once |
 | `SESSION_TTL_MINUTES` | `15` | How long a ready session ID stays on the page |
-| `PAIRING_TIMEOUT_SECONDS` | `300` | Total window for one pairing attempt |
+| `PAIRING_TIMEOUT_SECONDS` | `420` | Total window for one pairing attempt |
+| `CODE_REQUEST_ATTEMPTS` | `3` | Bounded pairing-code retries with backoff when WhatsApp answers rate-overlimit |
 | `RATE_LIMIT_START` | `6` | Pairing starts allowed per IP per window |
 | `RATE_LIMIT_WINDOW_MINUTES` | `10` | Rate-limit window |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy (correct client IP) |

@@ -144,7 +144,8 @@ export class PairingManager {
     });
     session.sock = sock;
     session.registered = registered;
-    session.codeSocketDone = false; // one code request per socket
+    session.codeSocketDone = false; // one code-request burst per socket
+    session.saveCreds = saveCreds;  // flush pairing state right after a code is issued
 
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (update) => this.handleConnectionUpdate(session, update).catch((e) => {
@@ -165,12 +166,17 @@ export class PairingManager {
         color: { dark: '#0B0F19', light: '#FFFFFF' },
       }).then((url) => { if (!session.finished && session.qr === update.qr) session.qrDataUrl = url; }).catch(() => {});
       this.log(session, 'qr issued');
-      // Pairing-code flow: one request per socket, on the qr event, after
-      // checking the number exists on WhatsApp. After a socket rebuild the
-      // SAME code is re-registered (fork's two-arg requestPairingCode) so
-      // the digits the user already saw stay valid.
+      // Pairing-code flow: one request burst per socket, on the qr event,
+      // after checking the number exists on WhatsApp. On shared hosting
+      // IPs (Render etc.) WhatsApp intermittently answers rate-overlimit;
+      // the SAME request is retried with backoff a bounded number of times
+      // instead of failing at once (max 3 IQ requests per socket, never
+      // spammed). After a socket rebuild the SAME code is re-registered
+      // (fork's two-arg requestPairingCode) so digits the user already saw
+      // stay valid.
       if (session.mode === 'code' && !session.registered && !session.codeSocketDone) {
         session.codeSocketDone = true;
+        const sockAtStart = session.sock;
         const reuse = typeof session.code === 'string' && session.code.length === 8;
         try {
           if (config.requireNumberCheck && typeof session.sock?.onWhatsApp === 'function') {
@@ -183,24 +189,40 @@ export class PairingManager {
               return;
             }
           }
-          const code = await session.sock.requestPairingCode(session.number, reuse ? session.code : undefined);
-          if (!session.finished) {
-            session.code = code;
+          let issued = null;
+          for (let attempt = 1; attempt <= config.codeRequestAttempts && !issued; attempt++) {
+            try {
+              issued = await sockAtStart.requestPairingCode(session.number, reuse ? session.code : undefined);
+            } catch (e) {
+              const msg = String(e?.message || e);
+              if (msg.includes('already in progress')) {
+                session.codeSocketDone = false; // retry on the next qr event
+                break;
+              }
+              if (msg.includes('rate-overlimit') && attempt < config.codeRequestAttempts) {
+                const waitMs = attempt * 5000; // 5s, then 10s
+                this.log(session, `rate-overlimit - retry ${attempt}/${config.codeRequestAttempts - 1} in ${waitMs / 1000}s`);
+                await sleep(waitMs);
+                if (session.finished || session.sock !== sockAtStart) return; // socket moved on; its qr event drives the next request
+                continue;
+              }
+              throw e;
+            }
+          }
+          if (issued && !session.finished) {
+            session.code = issued;
             session.status = 'waiting';
+            try { await session.saveCreds?.(); } catch {} // flush pairing state (reference does this too)
             this.log(session, reuse ? 'pairing code re-registered on new socket' : 'pairing code issued');
           }
         } catch (e) {
           const msg = String(e?.message || e);
-          if (msg.includes('already in progress')) {
-            session.codeSocketDone = false; // retry on the next qr event
-          } else if (msg.includes('rate-overlimit')) {
-            // WhatsApp throttles pairing-code requests per IP/identity.
-            this.fail(session, 'WhatsApp is limiting pairing-code requests right now - wait a few minutes and try again, or use the QR method');
-            return;
-          } else {
-            this.fail(session, `pairing code rejected: ${msg}`);
+          if (msg.includes('rate-overlimit')) {
+            this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method');
             return;
           }
+          this.fail(session, `pairing code rejected: ${msg}`);
+          return;
         }
       }
       return;
@@ -315,7 +337,9 @@ export class PairingManager {
   }
 
   // Session ID expires from memory after the TTL; expired pairings stop
-  // being polled. QR-mode sessions refresh a stale QR with a fresh socket.
+  // being polled. The fork auto-rotates QR refs every ~20s on the SAME
+  // socket, so no QR-refresh socket rebuilds here: fewer sockets keeps
+  // shared hosting IPs (Render) off WhatsApp's rate-overlimit radar.
   tick() {
     const now = Date.now();
     for (const session of [...this.sessions.values()]) {
@@ -325,17 +349,6 @@ export class PairingManager {
       }
       if (!session.finished && now - session.createdAt > config.pairingTimeoutMs + 5000) {
         this.fail(session, 'pairing window expired - start again');
-        continue;
-      }
-      if (!session.finished && session.mode === 'qr' && session.status === 'waiting'
-          && session.qrAt && now - session.qrAt > config.qrRefreshMs) {
-        if (session.reconnects >= config.maxReconnects) {
-          this.fail(session, 'connection kept dropping - start again');
-          continue;
-        }
-        session.reconnects++;
-        this.log(session, `qr stale - refreshing socket (${session.reconnects}/${config.maxReconnects})`);
-        this.startSocket(session).catch((e) => this.fail(session, e?.message || 'qr refresh failed'));
       }
     }
   }

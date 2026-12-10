@@ -16,7 +16,9 @@ export const config = {
   port: int(process.env.PORT, 8000),
   maxConcurrentPairings: int(process.env.MAX_CONCURRENT_PAIRINGS, 5),
   sessionTtlMs: int(process.env.SESSION_TTL_MINUTES, 15) * 60 * 1000,
-  pairingTimeoutMs: int(process.env.PAIRING_TIMEOUT_SECONDS, 300) * 1000,
+  // 420s like the reference pairing flow - leaves room for the bounded
+  // rate-overlimit retries before giving up.
+  pairingTimeoutMs: int(process.env.PAIRING_TIMEOUT_SECONDS, 420) * 1000,
   rateLimitStart: int(process.env.RATE_LIMIT_START, 6),
   rateLimitWindowMs: int(process.env.RATE_LIMIT_WINDOW_MINUTES, 10) * 60 * 1000,
   trustProxy: process.env.TRUST_PROXY === '1',
@@ -27,9 +29,11 @@ export const config = {
   // data directory (ZCode Sites, read-only-filesystem hosts); otherwise they
   // live next to the project like any classic panel deployment.
   tmpDir: path.join(process.env.DATA_DIR || ROOT, 'sessions_tmp'),
-  // A stale QR is replaced with a fresh socket after this long (WhatsApp QR
-  // secrets stop being accepted roughly a minute after they are issued).
-  qrRefreshMs: 50 * 1000,
+  // Bounded pairing-code request burst per socket: on shared hosting IPs
+  // WhatsApp intermittently answers rate-overlimit; retry with backoff up
+  // to this many IQ requests (never more - that is spam, and it makes the
+  // throttling worse).
+  codeRequestAttempts: int(process.env.CODE_REQUEST_ATTEMPTS, 3),
   maxReconnects: 6,
   publicPath: path.join(ROOT, 'public'),
 };
