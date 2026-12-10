@@ -62,6 +62,10 @@ Health check: `GET /health` → `{"ok":true,...}`
 | `SESSION_TTL_MINUTES` | `15` | How long a ready session ID stays on the page |
 | `PAIRING_TIMEOUT_SECONDS` | `420` | Total window for one pairing attempt |
 | `CODE_REQUEST_ATTEMPTS` | `3` | Bounded pairing-code retries with backoff when WhatsApp answers rate-overlimit |
+| `CODE_REQUEST_DELAY_MS` | `1500` | Pause after the QR event before the first pairing-code request |
+| `CODE_COOLDOWN_EVENTS` | `3` | Terminal rate-overlimit failures that trigger a code-mode cooldown |
+| `CODE_COOLDOWN_WINDOW_MINUTES` | `10` | Window the failures are counted in |
+| `CODE_COOLDOWN_MINUTES` | `10` | Cooldown length for pairing-code mode (QR stays available) |
 | `RATE_LIMIT_START` | `6` | Pairing starts allowed per IP per window |
 | `RATE_LIMIT_WINDOW_MINUTES` | `10` | Rate-limit window |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy (correct client IP) |
