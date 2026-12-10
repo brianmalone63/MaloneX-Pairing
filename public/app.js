@@ -1,11 +1,14 @@
 // MaloneX Pairing - frontend controller.
 // Polls the pairing session every 2s; UI states: idle / connecting / waiting
 // (code or QR) / connected / ready / failed / expired. No dependencies.
+// Transient network errors are tolerated (mobile data) - only several
+// consecutive failures stop the session.
 (() => {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
   const els = {
+    sys: $('sys-state'),
     status: $('status'), msg: $('msg'),
     tabs: { code: $('tab-code'), qr: $('tab-qr') },
     panels: { code: $('panel-code'), qr: $('panel-qr') },
@@ -21,10 +24,26 @@
 
   let sessionId = null;   // pairing session id (not the WhatsApp session)
   let pollTimer = null;
+  let pollFailures = 0;
   let mode = 'code';
   let lastStatus = null;
 
   els.year.textContent = String(new Date().getFullYear());
+
+  // ---------- system online chip ----------
+  const setSys = (ok) => {
+    els.sys.classList.toggle('online', ok);
+    els.sys.classList.toggle('offline', !ok);
+    els.sys.querySelector('.sys-text').textContent = ok ? 'System online' : 'Reconnecting...';
+  };
+  const checkHealth = async () => {
+    try {
+      const res = await fetch('/health', { cache: 'no-store' });
+      setSys(res.ok);
+    } catch { setSys(false); }
+  };
+  checkHealth();
+  setInterval(checkHealth, 30000);
 
   // ---------- status pill ----------
   const STATUS_LABEL = {
@@ -114,7 +133,7 @@
   const expireSessionUi = () => {
     stopCountdown();
     els.sessionCard.classList.add('hidden');
-    els.sessionId.value = '';
+    els.sessionId.textContent = '';
     setStatus('expired');
     showMsg('The session ID expired from the page - pair again to get a new one.');
   };
@@ -133,6 +152,7 @@
   const resetUi = () => {
     stopPolling();
     stopCountdown();
+    pollFailures = 0;
     els.codeBox.classList.add('hidden');
     els.qrBox.classList.add('hidden');
     els.sessionCard.classList.add('hidden');
@@ -143,6 +163,7 @@
 
   // ---------- start pairing ----------
   const startPairing = async (pairMode) => {
+    if (els.btnCode.disabled) return; // already running
     resetUi();
     const number = pairMode === 'code' ? digitsOf(els.phone.value) : null;
     if (pairMode === 'code') {
@@ -162,7 +183,9 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not start the pairing session');
       sessionId = data.id;
-      els.steps.classList.remove('hidden');
+      // Buttons unlock once the session exists: switching methods (code
+      // <-> QR) starts a fresh session instead of blocking for the old one.
+      setBusy(false);
       showMsg('Link session created - complete the next step on your phone.', true);
       pollTimer = setInterval(poll, 2000);
       poll();
@@ -179,7 +202,7 @@
 
   // ---------- regenerate ----------
   els.btnRegen.addEventListener('click', async () => {
-    if (!sessionId) return;
+    if (!sessionId || els.btnRegen.disabled) return;
     els.btnRegen.disabled = true;
     try {
       const res = await fetch(`/api/pair/${sessionId}/regenerate`, { method: 'POST' });
@@ -200,14 +223,19 @@
     if (!sessionId) return;
     let data;
     try {
-      const res = await fetch(`/api/pair/${sessionId}`);
+      const res = await fetch(`/api/pair/${sessionId}`, { cache: 'no-store' });
       data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Session lookup failed');
+      pollFailures = 0; // one success clears the transient-error counter
     } catch (e) {
-      setStatus('failed');
-      showMsg(e.message || 'Lost contact with the pairing server.');
-      stopPolling();
-      setBusy(false);
+      // Mobile networks drop requests; tolerate a few before giving up.
+      pollFailures++;
+      if (pollFailures >= 4) {
+        setStatus('failed');
+        showMsg(e.message || 'Lost contact with the pairing server.');
+        stopPolling();
+        setBusy(false);
+      }
       return;
     }
 
@@ -224,7 +252,7 @@
           hideMsg();
         }
         if (data.mode === 'qr' && data.qrDataUrl) {
-          els.qrImg.src = data.qrDataUrl;
+          if (els.qrImg.src !== data.qrDataUrl) els.qrImg.src = data.qrDataUrl;
           els.qrBox.classList.remove('hidden');
           hideMsg();
         }
@@ -241,7 +269,7 @@
         els.codeBox.classList.add('hidden');
         els.qrBox.classList.add('hidden');
         els.sessionCard.classList.remove('hidden');
-        els.sessionId.value = data.sessionId || '';
+        els.sessionId.textContent = data.sessionId || '';
         startCountdown(data.expiresAt);
         showMsg('Session ID generated. Copy it into your MaloneX SESSION environment variable.', true);
         break;
@@ -260,7 +288,7 @@
         stopCountdown();
         setBusy(false);
         els.sessionCard.classList.add('hidden');
-        els.sessionId.value = '';
+        els.sessionId.textContent = '';
         showMsg(data.error || 'The session ID expired from the page - pair again.');
         break;
 
@@ -271,10 +299,10 @@
 
   // ---------- copy buttons ----------
   els.btnCopyCode.addEventListener('click', () => {
-    const raw = els.codeText.textContent.replace(/-/g, '');
+    const raw = els.codeText.textContent.replace(/-/g, '').replace(/·/g, '');
     if (raw) copy(raw, els.btnCopyCode);
   });
   els.btnCopySession.addEventListener('click', () => {
-    if (els.sessionId.value) copy(els.sessionId.value, els.btnCopySession);
+    if (els.sessionId.textContent) copy(els.sessionId.textContent, els.btnCopySession);
   });
 })();

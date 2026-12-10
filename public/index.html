@@ -3,100 +3,97 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0B0F19">
-  <meta name="description" content="MaloneX Pairing - generate a WhatsApp session ID for your MaloneX bot. Pairing code or QR, straight from your phone.">
+  <meta name="theme-color" content="#06080F">
+  <meta name="description" content="MaloneX Pairing - link a WhatsApp account and get a session ID for your MaloneX bot. Pairing code or QR, straight from your phone.">
   <title>MaloneX Pairing</title>
   <link rel="stylesheet" href="style.css">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230B0F19'/%3E%3Cpath d='M8 7l7.2 9L8 25h3.4l5.3-6.9L22 25h4L17.9 14.6 24.5 7h-3.4l-4.4 5.8L12 7z' fill='%2322D3EE'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2306080F'/%3E%3Cpath d='M8 7l7.2 9L8 25h3.4l5.3-6.9L22 25h4L17.9 14.6 24.5 7h-3.4l-4.4 5.8L12 7z' fill='%2322D3EE'/%3E%3C/svg%3E">
 </head>
 <body>
-  <header class="site-header">
-    <div class="brand">
-      <svg class="brand-x" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-        <rect width="32" height="32" rx="7" fill="#0F1526"></rect>
-        <path d="M8 7l7.2 9L8 25h3.4l5.3-6.9L22 25h4L17.9 14.6 24.5 7h-3.4l-4.4 5.8L12 7z" fill="#22D3EE"></path>
-      </svg>
-      <div class="brand-text">
-        <span class="brand-name">Malone<b class="accent">X</b> Pairing</span>
-        <span class="brand-sub">WhatsApp session ID generator</span>
-      </div>
+  <div class="page">
+
+    <div id="sys-state" class="sys-line" role="status" aria-live="polite">
+      <span class="sys-dot" aria-hidden="true"></span>
+      <span class="sys-text">CHECKING SYSTEM</span>
     </div>
-    <div id="status" class="status-pill status-idle" role="status" aria-live="polite">Idle</div>
-  </header>
 
-  <main>
-    <p class="lead">Link a WhatsApp account and get a <code>SESSION</code> value for your MaloneX bot.
-      Choose pairing code or QR, complete it on your phone, then copy the session ID. Nothing is stored on the server.</p>
+    <header class="brand">
+      <div class="brand-badge" aria-hidden="true">
+        <svg class="brand-x" viewBox="0 0 32 32" focusable="false">
+          <path d="M8 7l7.2 9L8 25h3.4l5.3-6.9L22 25h4L17.9 14.6 24.5 7h-3.4l-4.4 5.8L12 7z" fill="#22D3EE"></path>
+        </svg>
+      </div>
+      <h1 class="brand-name">Malone<b class="accent">X</b> Pairing</h1>
+      <p class="brand-sub">WhatsApp device pairing</p>
+    </header>
 
-    <section class="card" aria-labelledby="pair-heading">
-      <div class="card-head">
-        <h2 id="pair-heading">Pair a device</h2>
+    <main>
+      <section class="card" aria-labelledby="pair-heading">
+        <h2 id="pair-heading" class="visually-hidden">Pair a device</h2>
+
         <div class="tabs" role="tablist" aria-label="Pairing method">
           <button type="button" id="tab-code" class="tab active" role="tab" aria-selected="true" aria-controls="panel-code">Pairing code</button>
           <button type="button" id="tab-qr" class="tab" role="tab" aria-selected="false" aria-controls="panel-qr">QR code</button>
         </div>
-      </div>
 
-      <div id="msg" class="msg hidden" role="alert"></div>
+        <div id="msg" class="msg hidden" role="alert"></div>
 
-      <div id="panel-code" class="panel" role="tabpanel">
-        <label for="phone">WhatsApp phone number</label>
-        <div class="row">
-          <input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="e.g. 2547XXXXXXXX" spellcheck="false">
-          <button id="btn-code" class="btn primary" type="button">Generate code</button>
+        <div class="status-row">
+          <span id="status" class="status-pill status-idle">Idle</span>
         </div>
-        <p class="hint">International format with country code, no plus sign, no spaces.</p>
-        <div id="code-box" class="code-box hidden">
-          <span id="code-text" class="code-text"></span>
-          <button id="btn-copy-code" class="btn ghost" type="button">Copy</button>
-          <button id="btn-regen" class="btn ghost" type="button">New code</button>
-        </div>
-      </div>
 
-      <div id="panel-qr" class="panel hidden" role="tabpanel">
-        <div class="row">
+        <div id="panel-code" class="panel" role="tabpanel">
+          <label class="field-label" for="phone">Phone number</label>
+          <div class="input-wrap">
+            <svg class="input-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.1.4 2.3.6 3.6.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C10.6 21 3 13.4 3 4c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.2.2 2.4.6 3.6.1.3 0 .7-.2 1l-2.3 2.2z"/></svg>
+            <input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="2547XXXXXXXX" spellcheck="false">
+          </div>
+          <button id="btn-code" class="btn primary" type="button">Generate pairing code</button>
+          <p class="hint">International format with country code, no plus sign.</p>
+
+          <div id="code-box" class="result-box hidden">
+            <p class="field-label centered">Pairing code</p>
+            <p id="code-text" class="code-display">····-····</p>
+            <div class="btn-row">
+              <button id="btn-copy-code" class="btn ghost" type="button">Copy code</button>
+              <button id="btn-regen" class="btn ghost" type="button">New code</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="panel-qr" class="panel hidden" role="tabpanel">
           <button id="btn-qr" class="btn primary" type="button">Show QR code</button>
+          <div id="qr-box" class="result-box hidden">
+            <div class="qr-frame"><img id="qr-img" alt="WhatsApp pairing QR code" width="228" height="228"></div>
+          </div>
         </div>
-        <div id="qr-box" class="qr-box hidden">
-          <img id="qr-img" alt="WhatsApp pairing QR code" width="240" height="240">
-          <p class="hint">Refreshes automatically while it waits.</p>
+
+        <div class="how">
+          <p class="field-label">How it works</p>
+          <ol class="steps" id="steps">
+            <li><b>01</b><span>Enter your number, generate a code or QR.</span></li>
+            <li><b>02</b><span>Open WhatsApp → Settings → Linked devices.</span></li>
+            <li><b>03</b><span>Link with phone number or scan, then copy your session ID.</span></li>
+          </ol>
         </div>
-      </div>
+      </section>
 
-      <ol id="steps" class="steps">
-        <li>Open WhatsApp on your phone.</li>
-        <li>Tap <strong>Settings</strong>, then <strong>Linked devices</strong>.</li>
-        <li>Tap <strong>Link a device</strong>.</li>
-        <li>For a code: tap <strong>Link with phone number instead</strong> and type the code above. For QR: point the scanner at the code above.</li>
-      </ol>
-    </section>
-
-    <section id="session-card" class="card hidden" aria-labelledby="session-heading">
-      <div class="card-head">
-        <h2 id="session-heading">Your session ID</h2>
-        <span id="session-expiry" class="pill-note"></span>
-      </div>
-      <p class="hint">Paste this as the <code>SESSION</code> environment variable of your MaloneX deployment. Keep it private: anyone holding it can read your chats.</p>
-      <textarea id="session-id" readonly spellcheck="false"></textarea>
-      <div class="row">
+      <section id="session-card" class="card hidden" aria-labelledby="session-heading">
+        <div class="session-head">
+          <h2 id="session-heading">Session ID</h2>
+          <span id="session-expiry" class="pill-note"></span>
+        </div>
+        <div id="session-id" class="session-value" tabindex="0"></div>
         <button id="btn-copy-session" class="btn primary" type="button">Copy session ID</button>
-      </div>
-    </section>
+        <p class="hint warn">Keep it private - anyone holding it can read your chats.</p>
+      </section>
+    </main>
 
-    <section class="card muted-card">
-      <h2>How it works</h2>
-      <ul class="facts">
-        <li>Codes and QR values come straight from WhatsApp through a live link session.</li>
-        <li>Your session ID is shown once and held in memory only - there is no database, and temporary pairing files are deleted the moment your ID is created.</li>
-        <li>Never share the session ID. If it leaks, unlink the device from your phone and pair again.</li>
-      </ul>
-    </section>
-  </main>
-
-  <footer class="site-footer">
-    <span>© <span id="year"></span> MaloneX</span>
-    <span class="footer-note">Runs on its own Baileys backend. No credentials are stored or logged.</span>
-  </footer>
+    <footer class="site-footer">
+      <span>© <span id="year"></span> MaloneX</span>
+      <span class="footer-note">No credentials stored or logged</span>
+    </footer>
+  </div>
 
   <script src="app.js"></script>
 </body>
