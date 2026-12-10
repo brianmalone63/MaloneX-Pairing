@@ -101,8 +101,38 @@
 
   const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
 
+  // ---------- session countdown ----------
+  // Polling stops once the session ID is ready, so the remaining time is
+  // tracked locally; when it runs out the UI flips to the expired state.
+  let expiryTimer = null;
+  const stopCountdown = () => { if (expiryTimer) { clearInterval(expiryTimer); expiryTimer = null; } };
+  const formatExpiry = (msLeft) => {
+    const min = Math.floor(msLeft / 60000);
+    const sec = Math.floor((msLeft % 60000) / 1000);
+    return min > 0 ? `${min} min ${String(sec).padStart(2, '0')}s left` : `${sec}s left`;
+  };
+  const expireSessionUi = () => {
+    stopCountdown();
+    els.sessionCard.classList.add('hidden');
+    els.sessionId.value = '';
+    setStatus('expired');
+    showMsg('The session ID expired from the page - pair again to get a new one.');
+  };
+  const startCountdown = (expiresAt) => {
+    stopCountdown();
+    if (!expiresAt) { els.sessionExpiry.textContent = ''; return; }
+    const render = () => {
+      const left = expiresAt - Date.now();
+      if (left <= 0) { expireSessionUi(); return; }
+      els.sessionExpiry.textContent = formatExpiry(left);
+    };
+    render();
+    expiryTimer = setInterval(render, 1000);
+  };
+
   const resetUi = () => {
     stopPolling();
+    stopCountdown();
     els.codeBox.classList.add('hidden');
     els.qrBox.classList.add('hidden');
     els.sessionCard.classList.add('hidden');
@@ -166,12 +196,6 @@
   });
 
   // ---------- polling ----------
-  const formatExpiry = (msLeft) => {
-    const min = Math.floor(msLeft / 60000);
-    const sec = Math.floor((msLeft % 60000) / 1000);
-    return min > 0 ? `${min} min ${sec}s left` : `${sec}s left`;
-  };
-
   async function poll() {
     if (!sessionId) return;
     let data;
@@ -218,13 +242,14 @@
         els.qrBox.classList.add('hidden');
         els.sessionCard.classList.remove('hidden');
         els.sessionId.value = data.sessionId || '';
-        els.sessionExpiry.textContent = data.expiresAt ? 'Available while this page is open' : '';
+        startCountdown(data.expiresAt);
         showMsg('Session ID generated. Copy it into your MaloneX SESSION environment variable.', true);
         break;
 
       case 'failed':
         setStatus('failed');
         stopPolling();
+        stopCountdown();
         setBusy(false);
         showMsg(data.error || 'Pairing failed - start again.');
         break;
@@ -232,6 +257,7 @@
       case 'expired':
         setStatus('expired');
         stopPolling();
+        stopCountdown();
         setBusy(false);
         els.sessionCard.classList.add('hidden');
         els.sessionId.value = '';

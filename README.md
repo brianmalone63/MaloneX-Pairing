@@ -64,6 +64,7 @@ Health check: `GET /health` → `{"ok":true,...}`
 | `RATE_LIMIT_START` | `6` | Pairing starts allowed per IP per window |
 | `RATE_LIMIT_WINDOW_MINUTES` | `10` | Rate-limit window |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy (correct client IP) |
+| `REQUIRE_NUMBER_CHECK` | `1` | Verify the number exists on WhatsApp before issuing a code (`0` for test deploys only) |
 
 ## API
 

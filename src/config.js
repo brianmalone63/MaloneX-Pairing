@@ -23,7 +23,10 @@ export const config = {
   // onWhatsApp existence check before issuing a pairing code. Keep this on
   // (default) in production; test deployments can set it to 0.
   requireNumberCheck: process.env.REQUIRE_NUMBER_CHECK !== '0',
-  tmpDir: path.join(ROOT, 'sessions_tmp'),
+  // Temp pairing folders go under DATA_DIR when the host provides a writable
+  // data directory (ZCode Sites, read-only-filesystem hosts); otherwise they
+  // live next to the project like any classic panel deployment.
+  tmpDir: path.join(process.env.DATA_DIR || ROOT, 'sessions_tmp'),
   // A stale QR is replaced with a fresh socket after this long (WhatsApp QR
   // secrets stop being accepted roughly a minute after they are issued).
   qrRefreshMs: 50 * 1000,

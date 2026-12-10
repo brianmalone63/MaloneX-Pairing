@@ -3,3 +3,4 @@ sessions_tmp/
 .env
 *.log
 .DS_Store
+.zcode-site/

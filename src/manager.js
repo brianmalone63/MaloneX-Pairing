@@ -93,7 +93,8 @@ export class PairingManager {
       status: 'connecting',
       error: null,
       code: null,
-      codeRequested: false,
+      codeSocketDone: false,
+      registered: false,
       qr: null,
       qrDataUrl: null,
       qrAt: 0,
@@ -122,6 +123,7 @@ export class PairingManager {
     const { state, saveCreds } = await useMultiFileAuthState(session.authFolder);
     const version = await this.getBaileysVersion();
 
+    const registered = looksRegistered(state.creds);
     const sock = makeWASocket({
       version: version || undefined,
       auth: {
@@ -137,10 +139,12 @@ export class PairingManager {
       // Fresh pairings present as WhatsApp Web on Ubuntu (required for
       // pairing-code registration); a reconnected registered session uses a
       // plain Android Chrome identity.
-      browser: looksRegistered(state.creds) ? ['Chrome', 'Android', '15'] : Browsers.ubuntu('Chrome'),
+      browser: registered ? ['Chrome', 'Android', '15'] : Browsers.ubuntu('Chrome'),
       logger: silentLogger,
     });
     session.sock = sock;
+    session.registered = registered;
+    session.codeSocketDone = false; // one code request per socket
 
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (update) => this.handleConnectionUpdate(session, update).catch((e) => {
@@ -161,10 +165,13 @@ export class PairingManager {
         color: { dark: '#0B0F19', light: '#FFFFFF' },
       }).then((url) => { if (!session.finished && session.qr === update.qr) session.qrDataUrl = url; }).catch(() => {});
       this.log(session, 'qr issued');
-      // Pairing-code flow: request exactly once per registration, on the qr
-      // event, after checking the number exists on WhatsApp.
-      if (session.mode === 'code' && !session.codeRequested) {
-        session.codeRequested = true;
+      // Pairing-code flow: one request per socket, on the qr event, after
+      // checking the number exists on WhatsApp. After a socket rebuild the
+      // SAME code is re-registered (fork's two-arg requestPairingCode) so
+      // the digits the user already saw stay valid.
+      if (session.mode === 'code' && !session.registered && !session.codeSocketDone) {
+        session.codeSocketDone = true;
+        const reuse = typeof session.code === 'string' && session.code.length === 8;
         try {
           if (config.requireNumberCheck && typeof session.sock?.onWhatsApp === 'function') {
             const exists = await Promise.race([
@@ -176,16 +183,20 @@ export class PairingManager {
               return;
             }
           }
-          const code = await session.sock.requestPairingCode(session.number);
+          const code = await session.sock.requestPairingCode(session.number, reuse ? session.code : undefined);
           if (!session.finished) {
             session.code = code;
             session.status = 'waiting';
-            this.log(session, 'pairing code issued');
+            this.log(session, reuse ? 'pairing code re-registered on new socket' : 'pairing code issued');
           }
         } catch (e) {
           const msg = String(e?.message || e);
           if (msg.includes('already in progress')) {
-            session.codeRequested = false; // retry on the next qr event
+            session.codeSocketDone = false; // retry on the next qr event
+          } else if (msg.includes('rate-overlimit')) {
+            // WhatsApp throttles pairing-code requests per IP/identity.
+            this.fail(session, 'WhatsApp is limiting pairing-code requests right now - wait a few minutes and try again, or use the QR method');
+            return;
           } else {
             this.fail(session, `pairing code rejected: ${msg}`);
             return;
@@ -239,7 +250,8 @@ export class PairingManager {
     }
     session.reconnects++;
     const delay = code === 515 ? 1000 : Math.min(3000 * Math.pow(1.5, session.reconnects - 1), 15000);
-    if (!session.code && session.mode === 'code') session.codeRequested = false;
+    // A rebuilt socket re-requests the pairing code on its qr event (same
+    // code if one was already shown), so nothing to reset here.
     this.log(session, `close (${statusCode}) - reconnect ${session.reconnects}/${config.maxReconnects} in ${delay}ms`);
     setTimeout(() => {
       if (!session.finished) this.startSocket(session).catch((e) => this.fail(session, e?.message || 'reconnect failed'));
@@ -317,7 +329,12 @@ export class PairingManager {
       }
       if (!session.finished && session.mode === 'qr' && session.status === 'waiting'
           && session.qrAt && now - session.qrAt > config.qrRefreshMs) {
-        this.log(session, 'qr stale - refreshing socket');
+        if (session.reconnects >= config.maxReconnects) {
+          this.fail(session, 'connection kept dropping - start again');
+          continue;
+        }
+        session.reconnects++;
+        this.log(session, `qr stale - refreshing socket (${session.reconnects}/${config.maxReconnects})`);
         this.startSocket(session).catch((e) => this.fail(session, e?.message || 'qr refresh failed'));
       }
     }
@@ -345,19 +362,23 @@ export class PairingManager {
     } catch {}
   }
 
-  // Request a fresh pairing code for a waiting code-mode session. The socket
-  // is rebuilt; the same 8-char code is re-registered on the new socket when
-  // possible so the digits the user sees stay valid.
+  // Request a fresh pairing code for a waiting code-mode session. The old
+  // auth state is discarded: tearing down a healthy socket mid-pairing
+  // aborts the pending request, and WhatsApp rejects an immediate re-pair
+  // from the SAME unregistered identity with loggedOut (verified live). A
+  // fresh identity - what any new visitor gets - pairs cleanly.
   async regenerate(id) {
     const session = this.sessions.get(id);
     if (!session) throw Object.assign(new Error('unknown pairing session'), { status: 404 });
     if (session.mode !== 'code') throw Object.assign(new Error('regeneration applies to pairing codes only'), { status: 400 });
     if (session.finished) throw Object.assign(new Error('this pairing is already finished - start a new one'), { status: 409 });
     session.reconnects = 0;
-    session.codeRequested = false;
-    session.code = null;
+    session.code = null; // regenerate means a genuinely new code
     session.status = 'connecting';
-    await this.startSocket(session); // next qr event re-issues the code
+    this.teardownSocket(session); // stop saveCreds before wiping the folder
+    try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
+    fs.mkdirSync(session.authFolder, { recursive: true });
+    await this.startSocket(session); // next qr event issues the new code
   }
 
   payload(id) {
