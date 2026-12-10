@@ -34,6 +34,15 @@ export const config = {
   // to this many IQ requests (never more - that is spam, and it makes the
   // throttling worse).
   codeRequestAttempts: int(process.env.CODE_REQUEST_ATTEMPTS, 3),
+  // Pause after the qr event (and the number check) before the first
+  // pairing-code IQ - lets the fresh handshake settle before asking.
+  codeRequestDelayMs: int(process.env.CODE_REQUEST_DELAY_MS, 1500),
+  // Instance-level cooldown for pairing-code mode: after this many
+  // rate-overlimit terminal failures inside the window, new code-mode
+  // pairings are rejected for codeCooldownMs. QR mode stays available.
+  codeCooldownEvents: int(process.env.CODE_COOLDOWN_EVENTS, 3),
+  codeCooldownWindowMs: int(process.env.CODE_COOLDOWN_WINDOW_MINUTES, 10) * 60 * 1000,
+  codeCooldownMs: int(process.env.CODE_COOLDOWN_MINUTES, 10) * 60 * 1000,
   maxReconnects: 6,
   publicPath: path.join(ROOT, 'public'),
 };

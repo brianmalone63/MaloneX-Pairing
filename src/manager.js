@@ -42,6 +42,10 @@ export class PairingManager {
     this.numberLocks = new Map();  // digits -> id (one pairing per number at a time)
     this.version = null;
     this.versionAt = 0;
+    // Instance-level rate-overlimit tracking (pairing-code mode only).
+    this.codeRateLimitEvents = []; // timestamps of terminal rate-overlimit failures
+    this.codeCooldownUntil = 0;
+    this.lastCodeError = null;     // { kind, status, message } for /health diagnostics
     this.tickTimer = setInterval(() => this.tick(), 5000);
     this.tickTimer.unref();
     this.sweepTimer = setInterval(() => this.sweepOrphans(), 5 * 60 * 1000);
@@ -81,7 +85,13 @@ export class PairingManager {
     if (mode !== 'code' && mode !== 'qr') throw Object.assign(new Error('mode must be "code" or "qr"'), { status: 400 });
     if (mode === 'code' && !digits) throw Object.assign(new Error('invalid phone number - use international format, e.g. 2547XXXXXXXX'), { status: 400 });
     if (this.activeCount >= config.maxConcurrentPairings) throw Object.assign(new Error('too many pairings running right now - try again in a minute'), { status: 429 });
-    if (mode === 'code' && this.numberLocks.has(digits)) throw Object.assign(new Error('a pairing for this number is already running - wait for it to finish'), { status: 429 });
+    if (mode === 'code') {
+      // Honest throttle guard: during a WhatsApp rate-overlimit window,
+      // burning more attempts only extends the throttle. QR stays open.
+      const coolLeft = this.codeCooldownRemainingMs();
+      if (coolLeft > 0) throw Object.assign(new Error(`pairing codes are temporarily cooling down on this server - try again in about ${Math.ceil(coolLeft / 60000)} minutes, or use the QR method`), { status: 429, kind: 'rate_limited' });
+      if (this.numberLocks.has(digits)) throw Object.assign(new Error('a pairing for this number is already running - wait for it to finish'), { status: 429 });
+    }
 
     const id = crypto.randomUUID();
     const authFolder = path.join(config.tmpDir, id);
@@ -190,21 +200,34 @@ export class PairingManager {
             }
           }
           let issued = null;
+          // Let the fresh handshake settle before the first pair-device IQ.
+          await sleep(config.codeRequestDelayMs);
+          if (session.finished || session.sock !== sockAtStart) return;
           for (let attempt = 1; attempt <= config.codeRequestAttempts && !issued; attempt++) {
             try {
               issued = await sockAtStart.requestPairingCode(session.number, reuse ? session.code : undefined);
             } catch (e) {
+              const raw = this.describeError(e);
+              this.log(session, `code request attempt ${attempt} raw error: ${JSON.stringify(raw)}`);
               const msg = String(e?.message || e);
               if (msg.includes('already in progress')) {
                 session.codeSocketDone = false; // retry on the next qr event
                 break;
               }
               if (msg.includes('rate-overlimit') && attempt < config.codeRequestAttempts) {
-                const waitMs = attempt * 5000; // 5s, then 10s
+                // Bounded backoff: 5s, then 15s. Never more attempts than
+                // configured - hammering extends WhatsApp's throttle.
+                const waits = [5000, 15000, 30000];
+                const waitMs = waits[Math.min(attempt - 1, waits.length - 1)];
                 this.log(session, `rate-overlimit - retry ${attempt}/${config.codeRequestAttempts - 1} in ${waitMs / 1000}s`);
                 await sleep(waitMs);
                 if (session.finished || session.sock !== sockAtStart) return; // socket moved on; its qr event drives the next request
                 continue;
+              }
+              if (msg.includes('rate-overlimit')) {
+                this.noteCodeRateLimit(raw);
+                this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method', 'rate_limited', raw);
+                return;
               }
               throw e;
             }
@@ -217,11 +240,15 @@ export class PairingManager {
           }
         } catch (e) {
           const msg = String(e?.message || e);
+          const raw = this.describeError(e);
+          this.log(session, `code request burst failed raw error: ${JSON.stringify(raw)}`);
           if (msg.includes('rate-overlimit')) {
-            this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method');
+            this.noteCodeRateLimit(raw);
+            this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method', 'rate_limited', raw);
             return;
           }
-          this.fail(session, `pairing code rejected: ${msg}`);
+          const kind = /connection|closed|timed? ?out|network/i.test(msg) ? 'network' : 'rejected';
+          this.fail(session, `pairing code rejected: ${msg}`, kind, raw);
           return;
         }
       }
@@ -314,16 +341,57 @@ export class PairingManager {
     this.log(session, 'session id ready (value never logged)');
   }
 
-  fail(session, message) {
+  fail(session, message, kind = 'error', raw = null) {
     if (session.finished) return;
     session.finished = true;
     session.status = 'failed';
     session.error = String(message || 'pairing failed');
+    session.errorKind = kind;
+    session.rawError = raw ? `${raw.status || ''} ${raw.message || ''}`.trim() || null : null;
     clearTimeout(session.timeout);
     this.teardownSocket(session);
     try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
     if (session.number) this.numberLocks.delete(session.number);
-    this.log(session, `failed: ${session.error}`);
+    this.log(session, `failed (${kind}): ${session.error}`);
+  }
+
+  // Compact, secret-free view of the underlying library error for logs and
+  // diagnostics. Boom errors carry only status/message/payload text.
+  describeError(e) {
+    return {
+      status: e?.output?.statusCode ?? e?.statusCode ?? null,
+      payloadError: e?.output?.payload?.error ?? null,
+      message: String(e?.message || e).slice(0, 200),
+    };
+  }
+
+  // Track terminal rate-overlimit failures and open an instance-wide
+  // pairing-code cooldown when they pile up inside the window.
+  noteCodeRateLimit(raw = null) {
+    const now = Date.now();
+    this.codeRateLimitEvents.push(now);
+    this.codeRateLimitEvents = this.codeRateLimitEvents.filter((t) => now - t < config.codeCooldownWindowMs);
+    this.lastCodeError = { kind: 'rate_limited', status: raw?.status ?? null, message: raw?.message ?? null, at: now };
+    if (this.codeRateLimitEvents.length >= config.codeCooldownEvents) {
+      this.codeCooldownUntil = now + config.codeCooldownMs;
+      this.codeRateLimitEvents = [];
+      console.log(`[manager] pairing-code mode cooling down until ${new Date(this.codeCooldownUntil).toISOString()} after ${config.codeCooldownEvents} rate-overlimit failures`);
+    }
+  }
+
+  codeCooldownRemainingMs() {
+    return Math.max(0, this.codeCooldownUntil - Date.now());
+  }
+
+  // Secret-free engine diagnostics for /health: cooldown state and the last
+  // raw code-request error kind. No numbers, codes or credentials.
+  healthSummary() {
+    const now = Date.now();
+    return {
+      codeCooldownRemainingMs: this.codeCooldownRemainingMs(),
+      rateLimitEventsInWindow: this.codeRateLimitEvents.filter((t) => now - t < config.codeCooldownWindowMs).length,
+      lastCodeError: this.lastCodeError,
+    };
   }
 
   teardownSocket(session) {
@@ -402,6 +470,8 @@ export class PairingManager {
       mode: session.mode,
       status: session.status,
       error: session.error,
+      errorKind: session.errorKind || null,
+      rawError: session.status === 'failed' ? (session.rawError || null) : null,
       code: session.finished ? null : session.code,
       qrDataUrl: session.finished ? null : session.qrDataUrl,
       qrAgeMs: session.qrAt ? Date.now() - session.qrAt : null,

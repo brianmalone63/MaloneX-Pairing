@@ -28,7 +28,12 @@ const ipOf = (req) => req.ip || 'unknown';
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 app.get('/health', (req, res) => {
-  res.json({ ok: true, uptime: process.uptime(), activePairings: manager.activeCount });
+  res.json({
+    ok: true,
+    uptime: process.uptime(),
+    activePairings: manager.activeCount,
+    codeEngine: manager.healthSummary(), // secret-free diagnostics
+  });
 });
 
 app.post('/api/pair', wrap(async (req, res) => {
