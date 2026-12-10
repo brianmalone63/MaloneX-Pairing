@@ -1,0 +1,90 @@
+// MaloneX Pairing - server entry.
+// Static frontend + JSON API. Same-origin only (no CORS), strict security
+// headers, per-IP rate limiting, bounded request bodies, no credential
+// material in any response except the one field the user came for.
+import express from 'express';
+import path from 'path';
+import { config } from './src/config.js';
+import { manager } from './src/manager.js';
+import { rateLimit } from './src/limiter.js';
+
+const app = express();
+if (config.trustProxy) app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '4kb' }));
+
+// Conservative security headers. The frontend ships no inline script/style,
+// so the CSP stays strict.
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+  next();
+});
+
+const ipOf = (req) => req.ip || 'unknown';
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+app.get('/health', (req, res) => {
+  res.json({ ok: true, uptime: process.uptime(), activePairings: manager.activeCount });
+});
+
+app.post('/api/pair', wrap(async (req, res) => {
+  const limit = rateLimit(`start:${ipOf(req)}`, config.rateLimitStart, config.rateLimitWindowMs);
+  if (!limit.ok) return res.status(429).json({ error: `too many pairing attempts - try again in ${limit.retryAfterSec}s` });
+  const { number, mode } = req.body || {};
+  try {
+    const id = await manager.createPairing({ number, mode: mode === 'qr' ? 'qr' : 'code' });
+    res.json({ id });
+  } catch (e) {
+    res.status(e?.status || 500).json({ error: e?.message || 'could not start pairing' });
+  }
+}));
+
+app.get('/api/pair/:id', wrap(async (req, res) => {
+  const limit = rateLimit(`poll:${ipOf(req)}`, 200, 60 * 1000);
+  if (!limit.ok) return res.status(429).json({ error: 'slow down' });
+  const payload = manager.payload(req.params.id);
+  if (!payload) return res.status(404).json({ error: 'unknown pairing session' });
+  res.json(payload);
+}));
+
+app.post('/api/pair/:id/regenerate', wrap(async (req, res) => {
+  const limit = rateLimit(`regen:${ipOf(req)}`, 10, config.rateLimitWindowMs);
+  if (!limit.ok) return res.status(429).json({ error: `too many regenerations - try again in ${limit.retryAfterSec}s` });
+  try {
+    await manager.regenerate(req.params.id);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(e?.status || 500).json({ error: e?.message || 'could not regenerate' });
+  }
+}));
+
+app.use(express.static(config.publicPath, { index: 'index.html' }));
+
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'not found' });
+  res.status(404).sendFile(path.join(config.publicPath, 'index.html'));
+});
+
+// Errors are logged server-side but never leak internals to the client.
+app.use((err, req, res, next) => {
+  console.log('[server] error:', err?.message || err);
+  if (res.headersSent) return next(err);
+  res.status(err?.status || 500).json({ error: err?.type === 'entity.too.large' ? 'request too large' : 'server error' });
+});
+
+const server = app.listen(config.port, () => {
+  console.log(`MaloneX Pairing running on port ${config.port}`);
+});
+
+const shutdown = (signal) => {
+  console.log(`[server] ${signal} - shutting down`);
+  manager.shutdown();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+};
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

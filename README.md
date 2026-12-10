@@ -1,0 +1,106 @@
+# MaloneX Pairing
+
+A production-ready WhatsApp session ID generator for **MaloneX**. Enter your
+phone number (or scan a QR), link the device, and copy a `SESSION` value that
+drops straight into your MaloneX deployment.
+
+- Real pairing-code and QR flows through a live Baileys link session
+- The session ID is held in memory only and shown once - nothing is written
+  to a database, and temporary pairing files are deleted the moment your ID
+  is created
+- No credentials in logs, rate limiting and concurrency caps built in
+
+## Session format (compatibility contract)
+
+The generated session ID is `base64(creds.json)` - no gzip, no prefix.
+
+MaloneX (`auth/auth.js`) accepts exactly this shape: plain JSON,
+base64-of-JSON, or base64-of-gzip(JSON), validated structurally, then written
+to `Session/creds.json` and migrated into its SQLite auth store on first
+boot. Do not change the encoder (`src/encoder.js`) without re-checking
+MaloneX's decoder.
+
+## Project structure
+
+```
+MaloneX-Pairing/
+├── server.js            # Express app: static frontend + JSON API + health
+├── src/
+│   ├── config.js        # Env config with safe defaults
+│   ├── limiter.js       # In-memory sliding-window rate limiter
+│   ├── encoder.js       # creds validation + base64 session encoding
+│   └── manager.js       # Baileys socket lifecycle per pairing session
+├── public/
+│   ├── index.html       # Single page, dark MaloneX identity
+│   ├── style.css
+│   └── app.js           # Polling state machine, copy buttons
+├── Procfile             # web: node server.js
+├── app.json             # Heroku/GuruTech-style panel manifest
+├── ecosystem.config.cjs # PM2
+├── .env.example
+└── DEPLOYMENT.md
+```
+
+## Install
+
+Requires Node.js 22 (`.nvmrc` included). The Baileys dependency is a GitHub
+fork, so `git` must be available during install.
+
+```bash
+npm install
+npm start            # listens on PORT (default 8000)
+```
+
+Health check: `GET /health` → `{"ok":true,...}`
+
+## Environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8000` | Server port (panels usually inject this) |
+| `MAX_CONCURRENT_PAIRINGS` | `5` | Live pairing sessions at once |
+| `SESSION_TTL_MINUTES` | `15` | How long a ready session ID stays on the page |
+| `PAIRING_TIMEOUT_SECONDS` | `300` | Total window for one pairing attempt |
+| `RATE_LIMIT_START` | `6` | Pairing starts allowed per IP per window |
+| `RATE_LIMIT_WINDOW_MINUTES` | `10` | Rate-limit window |
+| `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy (correct client IP) |
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/pair` | Start pairing: `{"mode":"code","number":"2547XXXXXXXX"}` or `{"mode":"qr"}` → `{id}` |
+| `GET` | `/api/pair/:id` | Status payload: `status`, `code`, `qrDataUrl`, `sessionId` (only when ready), `error` |
+| `POST` | `/api/pair/:id/regenerate` | New pairing code on a waiting session |
+| `GET` | `/health` | Health check |
+
+Statuses: `connecting` → `waiting` → `connected` → `ready`, or `failed` /
+`expired`. Terminal states never reconnect.
+
+## How pairing works
+
+1. The page starts a pairing session; the backend opens a Baileys link
+   session (WhatsApp Web on Ubuntu for fresh pairings).
+2. Pairing code: requested only on the `qr` event (the socket's pairing-ready
+   point), after an `onWhatsApp` existence check. Reconnects re-register the
+   **same** code so digits stay valid. QR: rendered server-side, refreshed
+   automatically when stale.
+3. On `open`, credentials are polled until fully flushed, validated, encoded
+   to base64, and surfaced on the page with a copy button.
+4. The link socket is closed immediately and the temp folder deleted - your
+   bot can then connect with the credentials without connection conflicts.
+
+## Security notes
+
+- Session IDs are never logged and expire from memory (default 15 min).
+- Per-IP rate limits on starting/regenerating; a per-number lock prevents
+  duplicate pairing for the same WhatsApp account.
+- Strict CSP and security headers; JSON body capped at 4 KB.
+- Keep the deployment behind HTTPS - the copy button uses the async
+  clipboard API on secure contexts, with a fallback elsewhere.
+
+## Attribution and license
+
+Original implementation for MaloneX. The pairing workflow was studied from
+the open-source Toxic-Pairing-XD project (workflow-level reference only; no
+code or branding reused). MIT - see `LICENSE`.

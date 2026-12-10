@@ -1,0 +1,20 @@
+{
+  "name": "malonex-pairing",
+  "version": "1.0.0",
+  "description": "MaloneX Pairing - WhatsApp session ID generator for MaloneX (pairing code + QR, real Baileys backend)",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": "22.x"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@whiskeysockets/baileys": "github:xhclintohn/Baileys#test",
+    "express": "^5.1.0",
+    "pino": "^10.1.0",
+    "qrcode": "^1.5.4"
+  }
+}

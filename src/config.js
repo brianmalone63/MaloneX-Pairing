@@ -1,0 +1,32 @@
+// Central configuration. Every knob is an environment variable with a safe
+// default so the project runs out of the box on any panel.
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(__dirname, '..');
+
+const int = (value, fallback) => {
+  const n = parseInt(String(value ?? ''), 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+export const config = {
+  root: ROOT,
+  port: int(process.env.PORT, 8000),
+  maxConcurrentPairings: int(process.env.MAX_CONCURRENT_PAIRINGS, 5),
+  sessionTtlMs: int(process.env.SESSION_TTL_MINUTES, 15) * 60 * 1000,
+  pairingTimeoutMs: int(process.env.PAIRING_TIMEOUT_SECONDS, 300) * 1000,
+  rateLimitStart: int(process.env.RATE_LIMIT_START, 6),
+  rateLimitWindowMs: int(process.env.RATE_LIMIT_WINDOW_MINUTES, 10) * 60 * 1000,
+  trustProxy: process.env.TRUST_PROXY === '1',
+  // onWhatsApp existence check before issuing a pairing code. Keep this on
+  // (default) in production; test deployments can set it to 0.
+  requireNumberCheck: process.env.REQUIRE_NUMBER_CHECK !== '0',
+  tmpDir: path.join(ROOT, 'sessions_tmp'),
+  // A stale QR is replaced with a fresh socket after this long (WhatsApp QR
+  // secrets stop being accepted roughly a minute after they are issued).
+  qrRefreshMs: 50 * 1000,
+  maxReconnects: 6,
+  publicPath: path.join(ROOT, 'public'),
+};

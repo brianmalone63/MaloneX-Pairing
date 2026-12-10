@@ -1,0 +1,14 @@
+{
+  "name": "MaloneX Pairing",
+  "description": "WhatsApp session ID generator for MaloneX - pairing code and QR with a live Baileys backend.",
+  "repository": "https://github.com/brianmalone63/MaloneX-Pairing",
+  "logo": "",
+  "keywords": ["whatsapp", "baileys", "malonex", "pairing", "session"],
+  "env": {
+    "MAX_CONCURRENT_PAIRINGS": { "description": "Live pairing sessions at once", "value": "5", "required": false },
+    "SESSION_TTL_MINUTES": { "description": "How long a ready session ID stays on the page", "value": "15", "required": false },
+    "PAIRING_TIMEOUT_SECONDS": { "description": "Total window for one pairing attempt", "value": "300", "required": false },
+    "TRUST_PROXY": { "description": "Set to 1 behind a reverse proxy", "value": "0", "required": false }
+  },
+  "formation": { "web": { "quantity": 1 } }
+}

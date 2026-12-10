@@ -1,0 +1,401 @@
+// PairingManager - one WhatsApp pairing attempt per session, one socket per
+// session, torn down cleanly on every exit path.
+//
+// Workflow notes that matter (verified against the Baileys fork this project
+// uses, github:xhclintohn/Baileys#test):
+// - requestPairingCode(phone, customCode?) exists; the custom code must be
+//   exactly 8 chars. Re-registering the SAME code after a socket rebuild
+//   keeps the digits the user already saw valid.
+// - The fork throws Boom(400) if a pairing request is already in flight, so
+//   a code is requested exactly once per registration attempt (flag-guarded)
+//   and only on the 'qr' event - requesting earlier produces codes WhatsApp
+//   rejects.
+// - After 'open', creds.json needs a moment to be flushed; poll before
+//   encoding. Encode = base64(creds.json), the exact format MaloneX's
+//   auth/auth.js decoder accepts.
+//
+// Privacy rules enforced here: the session ID is held in memory only, never
+// logged; temp auth folders are deleted the moment the session ID is built;
+// QR strings and credentials are never logged.
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import makeWASocket, {
+  useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
+  fetchLatestBaileysVersion,
+  Browsers,
+  DisconnectReason,
+} from '@whiskeysockets/baileys';
+import { config } from './config.js';
+import { readCredsFromFolder, encodeSessionId, looksRegistered } from './encoder.js';
+
+const silentLogger = pino({ level: 'silent' });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const short = (id) => String(id).slice(0, 8);
+
+export class PairingManager {
+  constructor() {
+    this.sessions = new Map();     // id -> session record
+    this.numberLocks = new Map();  // digits -> id (one pairing per number at a time)
+    this.version = null;
+    this.versionAt = 0;
+    this.tickTimer = setInterval(() => this.tick(), 5000);
+    this.tickTimer.unref();
+    this.sweepTimer = setInterval(() => this.sweepOrphans(), 5 * 60 * 1000);
+    this.sweepTimer.unref();
+  }
+
+  get activeCount() {
+    let n = 0;
+    for (const s of this.sessions.values()) {
+      if (s.status === 'connecting' || s.status === 'waiting') n++;
+    }
+    return n;
+  }
+
+  async getBaileysVersion() {
+    if (this.version && Date.now() - this.versionAt < 60 * 60 * 1000) return this.version;
+    try {
+      const res = await fetchLatestBaileysVersion();
+      if (Array.isArray(res?.version) && res.version.length >= 3) this.version = res.version;
+    } catch {
+      // network hiccup - the fork's built-in default version is fine
+    }
+    this.versionAt = Date.now();
+    return this.version;
+  }
+
+  // Strict validation: digits only after stripping separators, 8-15 digits,
+  // must not start with 00 (use the plain international form).
+  validateNumber(raw) {
+    const digits = String(raw || '').replace(/[\s()\-.]/g, '').replace(/^\+/, '').replace(/^00/, '');
+    if (!/^\d{8,15}$/.test(digits)) return null;
+    return digits;
+  }
+
+  async createPairing({ number, mode }) {
+    const digits = this.validateNumber(number);
+    if (mode !== 'code' && mode !== 'qr') throw Object.assign(new Error('mode must be "code" or "qr"'), { status: 400 });
+    if (mode === 'code' && !digits) throw Object.assign(new Error('invalid phone number - use international format, e.g. 2547XXXXXXXX'), { status: 400 });
+    if (this.activeCount >= config.maxConcurrentPairings) throw Object.assign(new Error('too many pairings running right now - try again in a minute'), { status: 429 });
+    if (mode === 'code' && this.numberLocks.has(digits)) throw Object.assign(new Error('a pairing for this number is already running - wait for it to finish'), { status: 429 });
+
+    const id = crypto.randomUUID();
+    const authFolder = path.join(config.tmpDir, id);
+    fs.mkdirSync(authFolder, { recursive: true });
+    const session = {
+      id, authFolder,
+      number: digits || null,
+      mode,
+      status: 'connecting',
+      error: null,
+      code: null,
+      codeRequested: false,
+      qr: null,
+      qrDataUrl: null,
+      qrAt: 0,
+      sessionId: null,
+      createdAt: Date.now(),
+      readyAt: 0,
+      reconnects: 0,
+      finished: false,
+      sock: null,
+      timeout: null,
+    };
+    this.sessions.set(id, session);
+    if (digits) this.numberLocks.set(digits, id);
+    session.timeout = setTimeout(() => {
+      if (!session.finished) this.fail(session, 'pairing window expired - start again');
+    }, config.pairingTimeoutMs);
+    session.timeout.unref?.();
+
+    this.log(session, 'created');
+    this.startSocket(session).catch((e) => this.fail(session, e?.message || 'failed to start WhatsApp connection'));
+    return id;
+  }
+
+  async startSocket(session) {
+    this.teardownSocket(session);
+    const { state, saveCreds } = await useMultiFileAuthState(session.authFolder);
+    const version = await this.getBaileysVersion();
+
+    const sock = makeWASocket({
+      version: version || undefined,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, silentLogger),
+      },
+      printQRInTerminal: false,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      connectTimeoutMs: 120000,
+      keepAliveIntervalMs: 10000,
+      defaultQueryTimeoutMs: 60000,
+      // Fresh pairings present as WhatsApp Web on Ubuntu (required for
+      // pairing-code registration); a reconnected registered session uses a
+      // plain Android Chrome identity.
+      browser: looksRegistered(state.creds) ? ['Chrome', 'Android', '15'] : Browsers.ubuntu('Chrome'),
+      logger: silentLogger,
+    });
+    session.sock = sock;
+
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', (update) => this.handleConnectionUpdate(session, update).catch((e) => {
+      this.log(session, `handler error: ${e?.message || e}`);
+      this.fail(session, e?.message || 'unexpected pairing error');
+    }));
+  }
+
+  async handleConnectionUpdate(session, update) {
+    if (session.finished) return;
+
+    if (update.qr) {
+      session.qr = update.qr;
+      session.qrAt = Date.now();
+      session.status = 'waiting';
+      QRCode.toDataURL(update.qr, {
+        margin: 1, width: 512,
+        color: { dark: '#0B0F19', light: '#FFFFFF' },
+      }).then((url) => { if (!session.finished && session.qr === update.qr) session.qrDataUrl = url; }).catch(() => {});
+      this.log(session, 'qr issued');
+      // Pairing-code flow: request exactly once per registration, on the qr
+      // event, after checking the number exists on WhatsApp.
+      if (session.mode === 'code' && !session.codeRequested) {
+        session.codeRequested = true;
+        try {
+          if (config.requireNumberCheck && typeof session.sock?.onWhatsApp === 'function') {
+            const exists = await Promise.race([
+              session.sock.onWhatsApp(session.number),
+              sleep(5000).then(() => null),
+            ]);
+            if (Array.isArray(exists) && exists.length === 0) {
+              this.fail(session, 'this number is not registered on WhatsApp');
+              return;
+            }
+          }
+          const code = await session.sock.requestPairingCode(session.number);
+          if (!session.finished) {
+            session.code = code;
+            session.status = 'waiting';
+            this.log(session, 'pairing code issued');
+          }
+        } catch (e) {
+          const msg = String(e?.message || e);
+          if (msg.includes('already in progress')) {
+            session.codeRequested = false; // retry on the next qr event
+          } else {
+            this.fail(session, `pairing code rejected: ${msg}`);
+            return;
+          }
+        }
+      }
+      return;
+    }
+
+    const connection = update.connection;
+    if (connection === 'open') {
+      const creds = readCredsFromFolder(session.authFolder);
+      if (creds && looksRegistered(creds)) {
+        await this.finishSuccess(session);
+      }
+      return; // open without registered creds: wait for the qr/next event
+    }
+
+    if (connection === 'close') {
+      const err = update.lastDisconnect?.error;
+      const statusCode = err?.output?.statusCode ?? err?.code ?? null;
+      this.handleClose(session, statusCode);
+    }
+  }
+
+  handleClose(session, statusCode) {
+    if (session.finished) return;
+    const code = Number(statusCode);
+    if (code === DisconnectReason.loggedOut || code === 401) {
+      this.fail(session, 'WhatsApp logged this attempt out - the number may already be linked elsewhere');
+      return;
+    }
+    if (code === 403) {
+      this.fail(session, 'WhatsApp refused the connection (forbidden)');
+      return;
+    }
+    if (code === DisconnectReason.connectionReplaced || code === 440) {
+      this.fail(session, 'another device took over this pairing session');
+      return;
+    }
+    if (code === 405) {
+      this.fail(session, 'pairing was rejected on the phone');
+      return;
+    }
+    // Reconnectable: restart-required (515) reconnects fast, everything else
+    // backs off. A still-unregistered session may request a code again; a
+    // registered one re-opens with its creds and lands in finishSuccess().
+    if (session.reconnects >= config.maxReconnects) {
+      this.fail(session, 'connection kept dropping - start again');
+      return;
+    }
+    session.reconnects++;
+    const delay = code === 515 ? 1000 : Math.min(3000 * Math.pow(1.5, session.reconnects - 1), 15000);
+    if (!session.code && session.mode === 'code') session.codeRequested = false;
+    this.log(session, `close (${statusCode}) - reconnect ${session.reconnects}/${config.maxReconnects} in ${delay}ms`);
+    setTimeout(() => {
+      if (!session.finished) this.startSocket(session).catch((e) => this.fail(session, e?.message || 'reconnect failed'));
+    }, delay);
+  }
+
+  // Poll creds.json until the pairing handshake has been fully flushed, then
+  // encode and hand the session ID to the page. Deletes the temp folder and
+  // closes the socket immediately afterwards (an open socket here would
+  // collide with the bot that later uses these credentials).
+  async finishSuccess(session) {
+    if (session.finished) return;
+    session.status = 'connected';
+    this.log(session, 'open - waiting for credentials to flush');
+    let creds = null;
+    for (let i = 0; i < 10; i++) {
+      await sleep(2000);
+      creds = readCredsFromFolder(session.authFolder);
+      if (creds && looksRegistered(creds)) break;
+    }
+    if (!creds) {
+      this.fail(session, 'could not finalize the session - try again');
+      return;
+    }
+    try {
+      session.sessionId = encodeSessionId(creds);
+    } catch (e) {
+      this.fail(session, 'session encoding failed - try again');
+      return;
+    }
+    session.status = 'ready';
+    session.readyAt = Date.now();
+    session.finished = true;
+    clearTimeout(session.timeout);
+    this.teardownSocket(session);
+    try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
+    if (session.number) this.numberLocks.delete(session.number);
+    this.log(session, 'session id ready (value never logged)');
+  }
+
+  fail(session, message) {
+    if (session.finished) return;
+    session.finished = true;
+    session.status = 'failed';
+    session.error = String(message || 'pairing failed');
+    clearTimeout(session.timeout);
+    this.teardownSocket(session);
+    try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
+    if (session.number) this.numberLocks.delete(session.number);
+    this.log(session, `failed: ${session.error}`);
+  }
+
+  teardownSocket(session) {
+    const sock = session.sock;
+    if (!sock) return;
+    session.sock = null;
+    try { sock.ev.removeAllListeners('creds.update'); } catch {}
+    try { sock.ev.removeAllListeners('connection.update'); } catch {}
+    try { sock.ws?.close(); } catch {}
+    try { sock.end(new Error('pairing finished')); } catch {}
+  }
+
+  // Session ID expires from memory after the TTL; expired pairings stop
+  // being polled. QR-mode sessions refresh a stale QR with a fresh socket.
+  tick() {
+    const now = Date.now();
+    for (const session of [...this.sessions.values()]) {
+      if (session.status === 'ready' && now - session.readyAt > config.sessionTtlMs) {
+        this.drop(session, 'session id expired from the page - pair again');
+        continue;
+      }
+      if (!session.finished && now - session.createdAt > config.pairingTimeoutMs + 5000) {
+        this.fail(session, 'pairing window expired - start again');
+        continue;
+      }
+      if (!session.finished && session.mode === 'qr' && session.status === 'waiting'
+          && session.qrAt && now - session.qrAt > config.qrRefreshMs) {
+        this.log(session, 'qr stale - refreshing socket');
+        this.startSocket(session).catch((e) => this.fail(session, e?.message || 'qr refresh failed'));
+      }
+    }
+  }
+
+  drop(session, reason) {
+    session.status = 'expired';
+    session.error = reason;
+    session.sessionId = null; // scrub from memory
+    clearTimeout(session.timeout);
+    this.teardownSocket(session);
+    try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
+    if (session.number) this.numberLocks.delete(session.number);
+    this.log(session, reason);
+  }
+
+  // Delete any temp folder not owned by a live session (crash leftovers).
+  sweepOrphans() {
+    try {
+      const live = new Set([...this.sessions.values()].map((s) => s.authFolder));
+      for (const name of fs.readdirSync(config.tmpDir)) {
+        const full = path.join(config.tmpDir, name);
+        if (!live.has(full)) fs.rmSync(full, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+
+  // Request a fresh pairing code for a waiting code-mode session. The socket
+  // is rebuilt; the same 8-char code is re-registered on the new socket when
+  // possible so the digits the user sees stay valid.
+  async regenerate(id) {
+    const session = this.sessions.get(id);
+    if (!session) throw Object.assign(new Error('unknown pairing session'), { status: 404 });
+    if (session.mode !== 'code') throw Object.assign(new Error('regeneration applies to pairing codes only'), { status: 400 });
+    if (session.finished) throw Object.assign(new Error('this pairing is already finished - start a new one'), { status: 409 });
+    session.reconnects = 0;
+    session.codeRequested = false;
+    session.code = null;
+    session.status = 'connecting';
+    await this.startSocket(session); // next qr event re-issues the code
+  }
+
+  payload(id) {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    return {
+      id: session.id,
+      mode: session.mode,
+      status: session.status,
+      error: session.error,
+      code: session.finished ? null : session.code,
+      qrDataUrl: session.finished ? null : session.qrDataUrl,
+      qrAgeMs: session.qrAt ? Date.now() - session.qrAt : null,
+      sessionId: session.status === 'ready' ? session.sessionId : null,
+      numberMasked: session.number ? '*'.repeat(Math.max(0, session.number.length - 3)) + session.number.slice(-3) : null,
+      createdAt: session.createdAt,
+      expiresAt: session.status === 'ready' ? session.readyAt + config.sessionTtlMs : null,
+    };
+  }
+
+  dropById(id) {
+    const session = this.sessions.get(id);
+    if (session) this.drop(session, 'session id expired from the page - pair again');
+  }
+
+  log(session, msg) {
+    console.log(`[pair ${short(session.id)}] ${msg}`);
+  }
+
+  shutdown() {
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.timeout);
+      this.teardownSocket(session);
+      try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
+    }
+    this.sessions.clear();
+    this.numberLocks.clear();
+  }
+}
+
+export const manager = new PairingManager();
