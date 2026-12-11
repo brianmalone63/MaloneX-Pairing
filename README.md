@@ -96,16 +96,35 @@ requested number; on mismatch the auto-send is skipped.
 
 **Success requires proof, not optimism:**
 
-1. A harmless probe message ("link verified - your session ID will arrive in
+1. Delivery waits for a stable, open socket first: WhatsApp sends a 515
+   restart seconds after linking, and a credential sent into that closing
+   socket gets swallowed. The flow waits (up to 30s) for the current socket
+   to be open again.
+2. A harmless probe message ("link verified - your session ID will arrive in
    this chat") is sent first. Credentials are withheld until the user's
    device acknowledges it (WhatsApp delivery ack, `messages.update` with
    status >= DELIVERY_ACK).
-2. The credential message is sent next; `delivered=true` is set only when
-   ITS acknowledgement arrives (default window 15s,
-   `DELIVERY_ACK_TIMEOUT_MS`). A resolved `sendMessage` promise alone means
-   the server accepted the message - it is never treated as delivery.
-3. A send that was accepted but not acknowledged is not resent
-   automatically (it may still land) - the user decides via Retry.
+3. After the probe ack, a short stabilization pause (`DELIVERY_STABILIZE_MS`,
+   default 3s - the reference pairing flows wait 5-50s) precedes the
+   credential message: `MALONEX SESSION GENERATED / Your MaloneX session ID:
+   / <full value> / Keep this credential private.` The full, untruncated
+   value is integrity-checked before the send (never a placeholder; an
+   empty/short value fails honestly instead of sending).
+4. `delivered=true` is set only when the credential message's OWN
+   acknowledgement arrives (default window 15s, `DELIVERY_ACK_TIMEOUT_MS`).
+   A resolved `sendMessage` promise alone means the server accepted the
+   message - it is never treated as delivery.
+5. A send that was accepted but not acknowledged is not resent
+   automatically (it may still land) - the user decides via Retry. Manual
+   retries skip the probe once the channel is verified (no duplicate pings).
+
+**Pairing requests only happen on explicit user action, once.** An `open`
+event means the pairing COMPLETED (`session.linked`): from that moment no
+socket of the session may ever request a pairing code again - the post-link
+515 rebuild reconnects silently instead of pinging the phone with
+"Enter code to link new device". Regeneration is capped per pairing
+(`SESSION_REGENERATE_MAX`, default 3); every cap, retry and code request is
+bounded and user-visible.
 
 **The session value never reaches the browser.** The API payload carries no
 session field in any state; once delivery is acknowledged the value is

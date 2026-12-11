@@ -56,6 +56,14 @@ export const config = {
   // How long to wait for the recipient device's delivery acknowledgement
   // (status >= DELIVERY_ACK) before a send is treated as not delivered.
   deliveryAckTimeoutMs: int(process.env.DELIVERY_ACK_TIMEOUT_MS, 15000),
+  // Stabilization pause between the acknowledged channel probe and the
+  // credential message. Both reference pairing flows wait several seconds
+  // between link and credential send; a freshly linked device can swallow
+  // messages sent instantly after the probe.
+  deliveryStabilizeMs: int(process.env.DELIVERY_STABILIZE_MS, 3000),
+  // Regenerations allowed per pairing session (each one triggers a new
+  // device-link notification on the phone, so it must not be unbounded).
+  regenerateMax: int(process.env.SESSION_REGENERATE_MAX, 3),
   maxReconnects: 6,
   publicPath: path.join(ROOT, 'public'),
 };
