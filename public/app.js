@@ -306,7 +306,9 @@
         els.codeBox.classList.add('hidden');
         els.qrBox.classList.add('hidden');
         // The session ID itself never reaches the browser. Success is shown
-        // ONLY for backend-verified (device-acknowledged) delivery.
+        // ONLY after the backend verified the WhatsApp send (Gifted
+        // reference semantics: the send resolved and the server accepted
+        // the message).
         if (data.delivered === true) {
           els.deliveryCard.classList.add('hidden');
           els.successCard.classList.remove('hidden');
@@ -335,7 +337,9 @@
           els.status.textContent = 'Sending to WhatsApp';
           showDelivery('Sending your session ID to your WhatsApp...', 'pending');
           showDeliveryDetail('');
-          if (readyPolls > 45) { // ~90s without a verdict: offer the retry path
+          if (readyPolls > 75) { // ~150s without a verdict: covers the Gifted
+            // post-link window (50s code / 10s QR) + socket settle + send
+            // retries before offering the retry path
             els.retryBtn.classList.remove('hidden');
             showDelivery('Delivery is taking unusually long - try again, or pair afresh.', 'warn');
             stopPolling();

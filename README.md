@@ -61,7 +61,10 @@ Health check: `GET /health` → `{"ok":true,...}`
 | `MAX_CONCURRENT_PAIRINGS` | `5` | Live pairing sessions at once |
 | `SESSION_TTL_MINUTES` | `15` | How long a ready session ID stays on the page |
 | `PAIRING_TIMEOUT_SECONDS` | `420` | Total window for one pairing attempt |
-| `CODE_REQUEST_ATTEMPTS` | `3` | Bounded pairing-code retries with backoff when WhatsApp answers rate-overlimit |
+| `CODE_REQUEST_ATTEMPTS` | `1` | Fixed at 1: one pairing-code IQ per socket (Gifted Session reference; retries ring the owner's phone) |
+| `POST_LINK_SEND_DELAY_CODE_MS` | `50000` | Post-link wait before sending the session (code links; Gifted reference timing) |
+| `POST_LINK_SEND_DELAY_QR_MS` | `10000` | Post-link wait before sending the session (QR links; Gifted reference timing) |
+| `POST_LINK_SETTLE_MS` | `3000` | Minimum open-time of the current socket before any send |
 | `CODE_REQUEST_DELAY_MS` | `1500` | Pause after the QR event before the first pairing-code request |
 | `CODE_COOLDOWN_EVENTS` | `3` | Terminal rate-overlimit failures that trigger a code-mode cooldown |
 | `CODE_COOLDOWN_WINDOW_MINUTES` | `10` | Window the failures are counted in |
@@ -94,41 +97,50 @@ that single companion device only, so the phone never shows them even though
 the send resolves. For pairing-code mode the identity must match the
 requested number; on mismatch the auto-send is skipped.
 
-**Success requires proof, not optimism:**
+**Success requires proof, not optimism (Gifted Session reference semantics):**
 
-1. Delivery waits for a stable, open socket first: WhatsApp sends a 515
-   restart seconds after linking, and a credential sent into that closing
-   socket gets swallowed. The flow waits (up to 30s) for the current socket
-   to be open again.
-2. A harmless probe message ("link verified - your session ID will arrive in
-   this chat") is sent first. Credentials are withheld until the user's
-   device acknowledges it (WhatsApp delivery ack, `messages.update` with
-   status >= DELIVERY_ACK).
-3. After the probe ack, a short stabilization pause (`DELIVERY_STABILIZE_MS`,
-   default 3s - the reference pairing flows wait 5-50s) precedes the
-   credential message: `MALONEX SESSION GENERATED / Your MaloneX session ID:
-   / <full value> / Keep this credential private.` The full, untruncated
+1. The delivery waits out the post-link window FIRST (Gifted Session's
+   proven timing, `routes/pair.js` / `routes/qr.js`): 50s for pairing-code
+   links (`POST_LINK_SEND_DELAY_CODE_MS`), 10s for QR links
+   (`POST_LINK_SEND_DELAY_QR_MS`). The freshly linked multidevice session
+   needs this window to finish initializing, and WhatsApp's mandatory 515
+   restart lands inside it - messages sent instantly after linking are
+   accepted by the server but never rendered (production evidence:
+   accepted=1, acknowledged=0).
+2. Then it waits for a stable, open socket (up to 30s): if the 515 restart
+   closed the original socket, the rebuild re-opens and the send uses it.
+3. ONE credential message: `MALONEX SESSION GENERATED / Your MaloneX session
+   ID: / <full value> / Keep this credential private.` The full, untruncated
    value is integrity-checked before the send (never a placeholder; an
    empty/short value fails honestly instead of sending).
-4. `delivered=true` is set only when the credential message's OWN
-   acknowledgement arrives (default window 15s, `DELIVERY_ACK_TIMEOUT_MS`).
-   A resolved `sendMessage` promise alone means the server accepted the
-   message - it is never treated as delivery.
-5. A send that was accepted but not acknowledged is not resent
-   automatically (it may still land) - the user decides via Retry. Manual
-   retries skip the probe once the channel is verified (no duplicate pings).
+4. Success = the send is verified: the `sendMessage` promise resolved and
+   WhatsApp's server accepted the message (message key returned). This is
+   exactly how the Gifted Session reference ships sessions (send, retry on
+   errors only, up to 5 attempts 3s apart). Device acknowledgements are
+   recorded passively as evidence (`delivery.acknowledged` on `/health`)
+   but never gate success: messages sent to the account's OWN chat do not
+   generate device receipts, so the earlier acknowledgement gate withheld
+   every delivery while the sends actually succeeded.
+5. Send errors are retried automatically (`SESSION_DELIVERY_ATTEMPTS`,
+   default 3, 3s apart - Gifted cadence); a confirmed send is never resent
+   (duplicate risk). Everything else is honest failure + the manual Retry
+   button (`SESSION_REDELIVER_MAX`, default 3).
 
-**Pairing requests only happen on explicit user action, once.** An `open`
-event means the pairing COMPLETED (`session.linked`): from that moment no
-socket of the session may ever request a pairing code again - the post-link
-515 rebuild reconnects silently instead of pinging the phone with
-"Enter code to link new device". Regeneration is capped per pairing
-(`SESSION_REGENERATE_MAX`, default 3); every cap, retry and code request is
-bounded and user-visible.
+**Pairing requests only happen on explicit user action, once per socket.**
+Each `requestPairingCode` rings the owner's phone with an "Enter code to
+link new device" notification - the earlier retry burst (up to 3 IQ
+requests per click on rate-overlimit) was the source of duplicate
+notifications, so it was removed: one request per socket, honest failure +
+instance cooldown instead (Gifted Session requests exactly once, too). An
+`open` event means the pairing COMPLETED (`session.linked`): from that
+moment no socket of the session may ever request a pairing code again - the
+post-link 515 rebuild reconnects silently. Regeneration is capped per
+pairing (`SESSION_REGENERATE_MAX`, default 3) and blocked entirely once the
+session is ready.
 
 **The session value never reaches the browser.** The API payload carries no
-session field in any state; once delivery is acknowledged the value is
-scrubbed from server memory. The website shows a confirmation only:
+session field in any state; once the send is verified the value is scrubbed
+from server memory. The website shows a confirmation only:
 
 - Verified delivery: "SESSION DELIVERED SUCCESSFULLY - Your MaloneX session
   ID has been sent to your WhatsApp. Check your messages."

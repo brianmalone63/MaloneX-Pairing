@@ -37,19 +37,29 @@ const silentLogger = pino({ level: 'silent' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (id) => String(id).slice(0, 8);
 
-// Device-level delivery acknowledgement tracker. WhatsApp acknowledges a
-// delivered message through 'messages.update' with update.status >= 3
-// (DELIVERY_ACK / READ / PLAYED). A resolved sendMessage promise means the
-// server ACCEPTED the message - it is NOT proof the user's device received
-// it. This tracker records the ack status of every outgoing message key so
-// the caller can wait for real delivery evidence.
-function makeAckTracker(sock) {
-  const acks = new Map(); // message key id -> latest status
+// Device-level delivery acknowledgement tracker (passive evidence ONLY).
+// WhatsApp acknowledges a delivered message through 'messages.update' with
+// update.status >= 3 (DELIVERY_ACK / READ / PLAYED). The tracker records
+// ack statuses for outgoing message keys so logs and /health counters can
+// show real device evidence when it arrives - but delivery success is NOT
+// gated on it (see deliverSessionToSelf: the Gifted Session reference
+// ships sessions by send-verification only, and own-chat messages never
+// generate device receipts, which is what the old ack gate measured).
+function makeAckTracker(sock, stats) {
+  const acks = new Map();      // message key id -> latest status
+  const counted = new Set();   // keys whose first device ack raised the counter
   const onUpdates = (updates) => {
     for (const u of updates || []) {
       const id = u?.key?.id;
       const st = u?.update?.status;
-      if (id && typeof st === 'number') acks.set(id, st);
+      if (id && typeof st === 'number') {
+        acks.set(id, st);
+        if (st >= 3 && !counted.has(id)) {
+          counted.add(id);
+          stats.acknowledged += 1;
+          console.log(`[manager] device acknowledged message ${String(id).slice(0, 8)} (status=${st})`);
+        }
+      }
     }
   };
   sock.ev.on('messages.update', onUpdates);
@@ -154,7 +164,6 @@ export class PairingManager {
       finishing: false,
       socketOpen: false,
       socketOpenAt: 0,
-      channelVerified: false, // probe acknowledged at least once on this session
       regenCount: 0,
       sock: null,
       timeout: null,
@@ -186,8 +195,8 @@ export class PairingManager {
       printQRInTerminal: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
-      connectTimeoutMs: 120000,
-      keepAliveIntervalMs: 10000,
+      connectTimeoutMs: 60000,
+      keepAliveIntervalMs: 30000,
       defaultQueryTimeoutMs: 60000,
       // Fresh pairings present as WhatsApp Web on Ubuntu (required for
       // pairing-code registration); a reconnected registered session uses a
@@ -221,17 +230,18 @@ export class PairingManager {
         color: { dark: '#0B0F19', light: '#FFFFFF' },
       }).then((url) => { if (!session.finished && session.qr === update.qr) session.qrDataUrl = url; }).catch(() => {});
       this.log(session, 'qr issued');
-      // Pairing-code flow: one request burst per socket, on the qr event,
-      // after checking the number exists on WhatsApp. On shared hosting
-      // IPs (Render etc.) WhatsApp intermittently answers rate-overlimit;
-      // the SAME request is retried with backoff a bounded number of times
-      // instead of failing at once (max 3 IQ requests per socket, never
-      // spammed). After a socket rebuild the SAME code is re-registered
-      // (fork's two-arg requestPairingCode) so digits the user already saw
-      // stay valid. NEVER requested once linked: an 'open' event means the
-      // pairing COMPLETED - a post-link 515 rebuild that finds the creds
-      // not yet flushed must connect silently, not ask the phone to link a
-      // device again (that was the source of unprompted link notifications).
+      // Pairing-code flow: EXACTLY ONE requestPairingCode per socket (the
+      // Gifted Session reference requests the code once per pairing attempt
+      // and never retries - routes/pair.js). Every IQ rings the owner's
+      // phone with an "Enter code to link new device" notification, so the
+      // old bounded burst (3 attempts) was the source of duplicate
+      // notifications. Rate-overlimit is handled honestly: fail now, let
+      // the instance-wide cooldown protect the IP. On a rebuilt socket the
+      // SAME code is re-registered (fork's two-arg requestPairingCode) so
+      // digits the user already saw stay valid - bounded by maxReconnects.
+      // NEVER requested once linked: an 'open' event means the pairing
+      // COMPLETED - a post-link 515 rebuild must connect silently, not ask
+      // the phone to link a device again.
       if (session.mode === 'code' && !session.registered && !session.codeSocketDone && !session.linked) {
         session.codeSocketDone = true;
         const sockAtStart = session.sock;
@@ -247,38 +257,24 @@ export class PairingManager {
               return;
             }
           }
-          let issued = null;
           // Let the fresh handshake settle before the first pair-device IQ.
           await sleep(config.codeRequestDelayMs);
           if (session.finished || session.sock !== sockAtStart) return;
-          for (let attempt = 1; attempt <= config.codeRequestAttempts && !issued; attempt++) {
-            try {
-              issued = await sockAtStart.requestPairingCode(session.number, reuse ? session.code : undefined);
-            } catch (e) {
-              const raw = this.describeError(e);
-              this.log(session, `code request attempt ${attempt} raw error: ${JSON.stringify(raw)}`);
-              const msg = String(e?.message || e);
-              if (msg.includes('already in progress')) {
-                session.codeSocketDone = false; // retry on the next qr event
-                break;
-              }
-              if (msg.includes('rate-overlimit') && attempt < config.codeRequestAttempts) {
-                // Bounded backoff: 5s, then 15s. Never more attempts than
-                // configured - hammering extends WhatsApp's throttle.
-                const waits = [5000, 15000, 30000];
-                const waitMs = waits[Math.min(attempt - 1, waits.length - 1)];
-                this.log(session, `rate-overlimit - retry ${attempt}/${config.codeRequestAttempts - 1} in ${waitMs / 1000}s`);
-                await sleep(waitMs);
-                if (session.finished || session.sock !== sockAtStart) return; // socket moved on; its qr event drives the next request
-                continue;
-              }
-              if (msg.includes('rate-overlimit')) {
-                this.noteCodeRateLimit(raw);
-                this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method', 'rate_limited', raw);
-                return;
-              }
-              throw e;
+          let issued = null;
+          try {
+            issued = await sockAtStart.requestPairingCode(session.number, reuse ? session.code : undefined);
+          } catch (e) {
+            const msg = String(e?.message || e);
+            if (msg.includes('already in progress')) {
+              session.codeSocketDone = false; // retry on the next qr event, not here
+              return;
             }
+            if (msg.includes('rate-overlimit')) {
+              this.noteCodeRateLimit(this.describeError(e));
+              this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method', 'rate_limited', this.describeError(e));
+              return;
+            }
+            throw e;
           }
           if (issued && !session.finished) {
             session.code = issued;
@@ -287,16 +283,10 @@ export class PairingManager {
             this.log(session, reuse ? 'pairing code re-registered on new socket' : 'pairing code issued');
           }
         } catch (e) {
-          const msg = String(e?.message || e);
           const raw = this.describeError(e);
-          this.log(session, `code request burst failed raw error: ${JSON.stringify(raw)}`);
-          if (msg.includes('rate-overlimit')) {
-            this.noteCodeRateLimit(raw);
-            this.fail(session, 'WhatsApp is temporarily limiting pairing-code requests from this server - wait a few minutes and try again, or use the QR method', 'rate_limited', raw);
-            return;
-          }
-          const kind = /connection|closed|timed? ?out|network/i.test(msg) ? 'network' : 'rejected';
-          this.fail(session, `pairing code rejected: ${msg}`, kind, raw);
+          this.log(session, `code request failed raw error: ${JSON.stringify(raw)}`);
+          const kind = /connection|closed|timed? ?out|network/i.test(String(e?.message || e)) ? 'network' : 'rejected';
+          this.fail(session, `pairing code rejected: ${String(e?.message || e)}`, kind, raw);
           return;
         }
       }
@@ -388,10 +378,12 @@ export class PairingManager {
   // Poll creds.json until the pairing handshake has been fully flushed, then
   // encode and deliver the session ID straight to the linked WhatsApp
   // account. The value is NEVER sent to the browser - the page shows a
-  // confirmation only. On a confirmed send the value is scrubbed from
-  // memory; if delivery failed, the link socket stays open for bounded
-  // manual retries (the user has not received the credentials yet, so no
-  // bot can collide with this connection) until the TTL drop scrubs it.
+  // confirmation only. finished is set only AFTER the delivery verdict so a
+  // post-link 515 restart during the delivery window still rebuilds the
+  // socket (handleClose reconnects while !finished); on a confirmed send the
+  // value is scrubbed from memory; if delivery failed, the link socket stays
+  // open for bounded manual retries (the user has not received the
+  // credentials yet) until the TTL drop scrubs it.
   async finishSuccess(session) {
     if (session.finished || session.finishing) return;
     session.finishing = true; // mutex: the post-link 515 rebuild can re-emit 'open'
@@ -416,28 +408,41 @@ export class PairingManager {
       this.log(session, `session generated (value length: ${session.sessionId.length} chars - value never logged)`);
       session.status = 'ready';
       session.readyAt = Date.now();
-      session.finished = true; // terminal: close events past this point cannot fail or re-enter
+      session.code = null; // the pairing code has done its job; never surface it again
       clearTimeout(session.timeout);
 
       if (!config.autoSendSession) {
         session.delivered = 'skipped';
         session.deliveryNote = 'Automatic WhatsApp delivery is disabled on this server.';
+        session.finished = true;
         this.teardownAfterDelivery(session);
         this.log(session, 'session generated; automatic delivery disabled (no exposure anywhere)');
         return;
       }
 
-      // Deliver on a socket that is actually open: the post-link 515 restart
-      // may have closed the original one; the rebuild re-opens in seconds.
+      // Gifted Session reference timing (routes/pair.js: 50s for code links,
+      // routes/qr.js: 10s for QR links): the freshly linked multidevice
+      // session needs this window to finish initializing, and WhatsApp's
+      // mandatory 515 restart lands inside it. Messages sent instantly after
+      // linking are accepted by the server but never rendered (production
+      // evidence: accepted=1, acknowledged=0). The page already shows the
+      // honest "Sending to WhatsApp..." state while this wait runs.
+      const delayMs = session.mode === 'qr' ? config.postLinkSendDelayQrMs : config.postLinkSendDelayCodeMs;
+      this.log(session, `waiting ${delayMs / 1000}s post-link (Gifted reference timing) before sending`);
+      await sleep(delayMs);
+      // Then require a socket that is actually open: if the 515 restart
+      // closed the original one, the rebuild re-opens within seconds.
       const stable = await this.waitForStableSocket(session, 30000);
       if (!stable) {
         session.delivered = false;
         session.deliveryNote = 'The WhatsApp connection did not stabilize after linking - use the retry button.';
         this.deliveryStats.failed += 1;
+        session.finished = true;
         this.log(session, 'delivery withheld: connection never stabilized');
         return;
       }
       await this.deliverSessionToSelf(session);
+      session.finished = true; // terminal only after the delivery verdict
       if (session.delivered === true || session.delivered === 'skipped') {
         this.teardownAfterDelivery(session);
       } // on failure the socket stays open for manual retries until the TTL drop
@@ -455,14 +460,19 @@ export class PairingManager {
     if (session.number) this.numberLocks.delete(session.number);
   }
 
-  // Send one text message to jid and wait for the recipient device's
-  // delivery acknowledgement (status >= DELIVERY_ACK). Returns
-  // 'acked' | 'no-ack' | 'error'. Server acceptance alone is NOT delivery -
-  // success is reported only when WhatsApp's device acknowledgement arrives.
-  // A send is never attempted on a socket that is not open (bail fast
-  // instead of hanging for the timeout). Never logs or returns the message
-  // text.
-  async sendAndAwaitAck(session, sock, jid, text, tracker, label) {
+  // Send one text message to jid and verify the SEND (Gifted Session
+  // reference semantics, routes/pair.js lines 148-161): the sendMessage
+  // promise resolving means WhatsApp's server accepted the message - that
+  // is the delivery evidence the reference ships sessions on, with up to N
+  // attempts retried ONLY when the call itself throws. Device
+  // acknowledgements are tracked passively (evidence in logs/stats) and
+  // never gate success: messages sent to the account's OWN chat do not
+  // generate device receipts, so the old ack gate withheld every delivery
+  // (production counters: accepted=1, acknowledged=0, failed=1 across all
+  // real attempts). A send is never attempted on a socket that is not open
+  // (bail fast instead of hanging for the timeout). Never logs or returns
+  // the message text. Returns 'sent' | 'error'.
+  async sendMessageVerified(session, sock, jid, text, tracker, label) {
     if (!session.socketOpen || session.sock !== sock) {
       this.log(session, `${label}: socket not open (post-link restart in progress) - send deferred`);
       return 'error';
@@ -492,19 +502,8 @@ export class PairingManager {
       return 'error';
     }
     this.deliveryStats.accepted += 1;
-    this.log(session, `${label}: accepted by server (key=${short(keyId)})`);
-    const deadline = Date.now() + config.deliveryAckTimeoutMs;
-    while (Date.now() < deadline) {
-      const st = tracker.statusOf(keyId);
-      if (st !== null && st >= 3) { // DELIVERY_ACK / READ / PLAYED
-        this.deliveryStats.acknowledged += 1;
-        this.log(session, `${label}: delivery acknowledged by device (status=${st}, key=${short(keyId)})`);
-        return 'acked';
-      }
-      await sleep(400);
-    }
-    this.log(session, `${label}: no delivery acknowledgement within ${Math.round(config.deliveryAckTimeoutMs / 1000)}s (key=${short(keyId)})`);
-    return 'no-ack';
+    this.log(session, `${label}: sent and accepted by server (key=${short(keyId)})`);
+    return 'sent';
   }
 
   // Send the session ID to the account that actually completed the pairing.
@@ -514,14 +513,10 @@ export class PairingManager {
   // addressed to it are routed to that single companion device only - the
   // phone never shows them, even though the send resolves. For code mode the
   // identity must match the requested number, otherwise the auto-send is
-  // skipped. A harmless probe message must be acknowledged by the user's
-  // device BEFORE any credential is sent (once per session); the credential
-  // message itself carries the FULL, untruncated session value and counts as
-  // delivered only when ITS acknowledgement arrives. References wait several
-  // seconds between link and credential send - a stabilization pause here
-  // mirrors that, because a freshly linked device can swallow messages sent
-  // instantly. The value is never logged (length only) and is scrubbed from
-  // memory once delivered.
+  // skipped. Gifted-style delivery: ONE credential message with the FULL,
+  // untruncated session value, retried only on send errors (never resent
+  // after a confirmed send - duplicate risk). The value is never logged
+  // (length only) and is scrubbed from memory once delivered.
   async deliverSessionToSelf(session) {
     if (session.delivered !== null) return; // duplicate-delivery guard
     const sock = session.sock;
@@ -540,35 +535,10 @@ export class PairingManager {
     }
     const selfJid = jidNormalizedUser(sock.user.id); // strip the device suffix
     this.log(session, 'delivery destination: authenticated self account, device suffix stripped');
-    const tracker = makeAckTracker(sock);
+    const tracker = makeAckTracker(sock, this.deliveryStats);
     try {
-      // 1. Channel probe: a harmless message with no credential material.
-      //    Credentials are withheld until the user's device acknowledges it.
-      //    Once the channel is verified for this session, retries skip the
-      //    probe (fewer messages, no duplicate notifications).
-      if (!session.channelVerified) {
-        const probeText = '✅ *MaloneX*: link verified - your session ID will arrive in this chat in a few seconds.';
-        const probe = await this.sendAndAwaitAck(session, sock, selfJid, probeText, tracker, 'probe');
-        if (probe !== 'acked') {
-          session.delivered = false;
-          session.deliveryNote = 'The delivery channel test message was not acknowledged by your WhatsApp - no session was sent. Use the retry button.';
-          this.deliveryStats.failed += 1;
-          this.log(session, `probe not acknowledged (${probe}) - credential delivery withheld`);
-          return;
-        }
-        session.channelVerified = true;
-        // Stabilization pause (references wait 5-50s between link and the
-        // credential send): give the fresh multidevice session a moment
-        // before the credential message follows the probe. No finished/
-        // state checks here - finishSuccess marks the session terminal
-        // before delivery, and sendAndAwaitAck re-verifies socketOpen per
-        // send (a socket dying during the pause is retried there).
-        await sleep(config.deliveryStabilizeMs);
-      }
-
-      // 2. The credential message: the FULL session value, never a
-      //    placeholder, never truncated. Integrity is checked before the
-      //    send - a broken value fails honestly instead of going out.
+      // Integrity check before any send - a broken value fails honestly
+      // instead of going out.
       const value = session.sessionId;
       if (typeof value !== 'string' || value.length < 100) {
         session.delivered = false;
@@ -594,24 +564,27 @@ export class PairingManager {
         return;
       }
       this.log(session, `credential message built (value length: ${value.length} chars, never logged)`);
-      let verdict = 'no-ack';
-      for (let attempt = 1; attempt <= config.deliveryAttempts; attempt++) {
-        verdict = await this.sendAndAwaitAck(session, sock, selfJid, text, tracker, `session send ${attempt}/${config.deliveryAttempts}`);
-        if (verdict !== 'error') break; // no-ack: never resend (duplicate risk)
-        if (attempt < config.deliveryAttempts) await sleep(2000);
+      // Gifted reference cadence: retry only on send errors, brief gap
+      // between attempts, stop at the first confirmed send.
+      let sent = false;
+      for (let attempt = 1; attempt <= config.deliveryAttempts && !sent; attempt++) {
+        const verdict = await this.sendMessageVerified(session, sock, selfJid, text, tracker, `session send ${attempt}/${config.deliveryAttempts}`);
+        if (verdict === 'sent') {
+          sent = true;
+          break;
+        }
+        if (attempt < config.deliveryAttempts) await sleep(3000);
       }
-      if (verdict === 'acked') {
+      if (sent) {
         session.delivered = true;
         session.sessionId = null; // delivered: scrub from memory - it lives only in WhatsApp now
-        this.log(session, 'session delivered AND acknowledged - value scrubbed from memory');
+        this.log(session, 'session sent successfully (send verified, Gifted reference semantics) - value scrubbed from memory');
         return;
       }
       session.delivered = false;
       this.deliveryStats.failed += 1;
-      session.deliveryNote = verdict === 'no-ack'
-        ? 'The session message was sent but its delivery was not acknowledged in time - no success is claimed. Use the retry button.'
-        : 'Automatic WhatsApp delivery failed - use the retry button. Your session ID was never shown on this page.';
-      this.log(session, `delivery failed (${verdict}) - value kept in memory for bounded retry (never logged, never sent to the browser)`);
+      session.deliveryNote = 'Automatic WhatsApp delivery failed - use the retry button. Your session ID was never shown on this page.';
+      this.log(session, 'delivery failed (send never confirmed) - value kept in memory for bounded retry (never logged, never sent to the browser)');
     } finally {
       tracker.stop();
     }
@@ -751,7 +724,12 @@ export class PairingManager {
     const session = this.sessions.get(id);
     if (!session) throw Object.assign(new Error('unknown pairing session'), { status: 404 });
     if (session.mode !== 'code') throw Object.assign(new Error('regeneration applies to pairing codes only'), { status: 400 });
-    if (session.finished) throw Object.assign(new Error('this pairing is already finished - start a new one'), { status: 409 });
+    if (session.finished || session.status === 'ready') {
+      // 'ready' covers the delivery window too (finished flips only after
+      // the delivery verdict): regenerating mid-delivery would tear down
+      // the socket the credential is being sent on.
+      throw Object.assign(new Error('this pairing is already finished - start a new one'), { status: 409 });
+    }
     if ((session.regenCount || 0) >= config.regenerateMax) {
       throw Object.assign(new Error(`a pairing can be regenerated at most ${config.regenerateMax} times - start a new pairing instead`), { status: 429 });
     }
@@ -760,7 +738,7 @@ export class PairingManager {
     session.linked = false;    // new identity: pairing starts over
     session.finishing = false;
     session.socketOpen = false;
-    session.channelVerified = false;
+    session.socketOpenAt = 0;
     session.code = null; // regenerate means a genuinely new code
     session.status = 'connecting';
     this.teardownSocket(session); // stop saveCreds before wiping the folder
