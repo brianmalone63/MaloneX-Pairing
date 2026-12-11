@@ -1,18 +1,29 @@
 // PairingManager - one WhatsApp pairing attempt per session, one socket per
 // session, torn down cleanly on every exit path.
 //
-// Workflow notes that matter (verified against the Baileys fork this project
-// uses, github:xhclintohn/Baileys#test):
-// - requestPairingCode(phone, customCode?) exists; the custom code must be
-//   exactly 8 chars. Re-registering the SAME code after a socket rebuild
-//   keeps the digits the user already saw valid.
-// - The fork throws Boom(400) if a pairing request is already in flight, so
-//   a code is requested exactly once per registration attempt (flag-guarded)
-//   and only on the 'qr' event - requesting earlier produces codes WhatsApp
-//   rejects.
+// Library note (evidence-backed, 2026-12): this service originally ran on
+// the github:xhclintohn/Baileys#test fork. On that fork, sends from the
+// freshly linked pairing socket were ACCEPTED by the server (sendMessage
+// resolved, /health accepted=1 failed=0) but never rendered on the phone -
+// twice, across two delivery strategies. The fork's own pairing pipeline
+// (lib/Utils/pairing.js, startPairing - the code behind Toxic-MD's pairing
+// site) refuses to send from its pairing sockets and hands {sessionId,
+// userJid} to the host for delivery from an already-provisioned connection.
+// The Gifted Session reference (primary) runs upstream baileys@6.7.21 and
+// ships sessions from the pairing socket after the post-link window - in
+// production, at scale. This project therefore switched to the exact same
+// upstream pin ("@whiskeysockets/baileys": "npm:baileys@6.7.21") and keeps
+// the Gifted delivery flow. On upstream the protocol sequence after a
+// pairing-code entry is: pair-success (creds registered, NO 'open' yet) ->
+// server 515 restart -> reconnect -> 'open' fires on the re-established
+// connection -> the delivery window runs entirely on that final socket.
+// - requestPairingCode(phone, customCode?) exists upstream too (the custom
+//   code must be exactly 8 chars); re-registering the SAME code after a
+//   rebuild keeps the digits the user already saw valid.
 // - After 'open', creds.json needs a moment to be flushed; poll before
-//   encoding. Encode = base64(creds.json), the exact format MaloneX's
-//   auth/auth.js decoder accepts.
+//   encoding. Encode = base64(creds.json) - byte-for-byte the same shape as
+//   the fork's buildSessionId() and what MaloneX's auth/auth.js decoder
+//   accepts.
 //
 // Privacy rules enforced here: the session ID is held in memory only, never
 // logged; temp auth folders are deleted the moment the session ID is built;
@@ -185,7 +196,6 @@ export class PairingManager {
     const { state, saveCreds } = await useMultiFileAuthState(session.authFolder);
     const version = await this.getBaileysVersion();
 
-    const registered = looksRegistered(state.creds);
     const sock = makeWASocket({
       version: version || undefined,
       auth: {
@@ -199,13 +209,13 @@ export class PairingManager {
       keepAliveIntervalMs: 30000,
       defaultQueryTimeoutMs: 60000,
       // Fresh pairings present as WhatsApp Web on Ubuntu (required for
-      // pairing-code registration); a reconnected registered session uses a
-      // plain Android Chrome identity.
-      browser: registered ? ['Chrome', 'Android', '15'] : Browsers.ubuntu('Chrome'),
+      // pairing-code registration); the SAME identity is reused across
+      // reconnects (Gifted reference: one browser declaration per flow).
+      browser: Browsers.ubuntu('Chrome'),
       logger: silentLogger,
     });
     session.sock = sock;
-    session.registered = registered;
+    session.registered = looksRegistered(state.creds);
     session.socketOpen = false; // per-socket state; 'open' sets it, 'close' clears it
     session.socketOpenAt = 0;
     session.codeSocketDone = false; // one code-request burst per socket
