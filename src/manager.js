@@ -28,6 +28,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   Browsers,
   DisconnectReason,
+  jidNormalizedUser,
 } from '@whiskeysockets/baileys';
 import { config } from './config.js';
 import { readCredsFromFolder, encodeSessionId, looksRegistered } from './encoder.js';
@@ -36,12 +37,38 @@ const silentLogger = pino({ level: 'silent' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (id) => String(id).slice(0, 8);
 
+// Device-level delivery acknowledgement tracker. WhatsApp acknowledges a
+// delivered message through 'messages.update' with update.status >= 3
+// (DELIVERY_ACK / READ / PLAYED). A resolved sendMessage promise means the
+// server ACCEPTED the message - it is NOT proof the user's device received
+// it. This tracker records the ack status of every outgoing message key so
+// the caller can wait for real delivery evidence.
+function makeAckTracker(sock) {
+  const acks = new Map(); // message key id -> latest status
+  const onUpdates = (updates) => {
+    for (const u of updates || []) {
+      const id = u?.key?.id;
+      const st = u?.update?.status;
+      if (id && typeof st === 'number') acks.set(id, st);
+    }
+  };
+  sock.ev.on('messages.update', onUpdates);
+  return {
+    statusOf: (id) => acks.get(id) ?? null,
+    stop: () => { try { sock.ev.off('messages.update', onUpdates); } catch {} },
+  };
+}
+
 export class PairingManager {
   constructor() {
     this.sessions = new Map();     // id -> session record
     this.numberLocks = new Map();  // digits -> id (one pairing per number at a time)
     this.version = null;
     this.versionAt = 0;
+    // Secret-free delivery evidence counters (surfaced on /health): messages
+    // accepted by the server, acknowledged by the recipient device, and
+    // terminal delivery failures.
+    this.deliveryStats = { accepted: 0, acknowledged: 0, failed: 0 };
     // Instance-level rate-overlimit tracking (pairing-code mode only).
     this.codeRateLimitEvents = []; // timestamps of terminal rate-overlimit failures
     this.codeCooldownUntil = 0;
@@ -365,12 +392,63 @@ export class PairingManager {
     if (session.number) this.numberLocks.delete(session.number);
   }
 
+  // Send one text message to jid and wait for the recipient device's
+  // delivery acknowledgement (status >= DELIVERY_ACK). Returns
+  // 'acked' | 'no-ack' | 'error'. Server acceptance alone is NOT delivery -
+  // success is reported only when WhatsApp's device acknowledgement arrives.
+  // Never logs or returns the message text.
+  async sendAndAwaitAck(session, sock, jid, text, tracker, label) {
+    let send;
+    try {
+      send = sock.sendMessage(jid, { text });
+      send.catch(() => {}); // a raced-out rejection must not raise unhandled
+    } catch (e) {
+      this.log(session, `${label}: send failed to start: ${String(e?.message || e).slice(0, 120)}`);
+      return 'error';
+    }
+    let result = null;
+    try {
+      // Bound each attempt so a hung socket cannot stall the cleanup.
+      result = await Promise.race([
+        send,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('send timed out')), 20000)),
+      ]);
+    } catch (e) {
+      this.log(session, `${label}: send error: ${String(e?.message || e).slice(0, 120)}`);
+      return 'error';
+    }
+    const keyId = result?.key?.id;
+    if (!keyId) {
+      this.log(session, `${label}: send returned no message key - treating as failure`);
+      return 'error';
+    }
+    this.deliveryStats.accepted += 1;
+    this.log(session, `${label}: accepted by server (key=${short(keyId)})`);
+    const deadline = Date.now() + config.deliveryAckTimeoutMs;
+    while (Date.now() < deadline) {
+      const st = tracker.statusOf(keyId);
+      if (st !== null && st >= 3) { // DELIVERY_ACK / READ / PLAYED
+        this.deliveryStats.acknowledged += 1;
+        this.log(session, `${label}: delivery acknowledged by device (status=${st}, key=${short(keyId)})`);
+        return 'acked';
+      }
+      await sleep(400);
+    }
+    this.log(session, `${label}: no delivery acknowledgement within ${Math.round(config.deliveryAckTimeoutMs / 1000)}s (key=${short(keyId)})`);
+    return 'no-ack';
+  }
+
   // Send the session ID to the account that actually completed the pairing.
   // The destination is the authenticated WhatsApp identity reported by the
-  // socket itself (sock.user.id) - never a number typed into a form. For
-  // code mode the identity must match the requested number, otherwise the
-  // auto-send is skipped. Runs exactly once per state (guarded), never
-  // logs the session value, and scrubs it from memory once delivered.
+  // socket itself (sock.user.id), passed through jidNormalizedUser FIRST:
+  // the raw id carries a device suffix (user:NN@s.whatsapp.net) and messages
+  // addressed to it are routed to that single companion device only - the
+  // phone never shows them, even though the send resolves. For code mode the
+  // identity must match the requested number, otherwise the auto-send is
+  // skipped. A harmless probe message must be acknowledged by the user's
+  // device BEFORE any credential is sent; the credential message itself
+  // counts as delivered only when ITS acknowledgement arrives. The value is
+  // never logged and is scrubbed from memory once delivered.
   async deliverSessionToSelf(session) {
     if (session.delivered !== null) return; // duplicate-delivery guard
     const sock = session.sock;
@@ -387,35 +465,54 @@ export class PairingManager {
       this.log(session, 'auto-send skipped: linked identity differs from requested number (masked)');
       return;
     }
-    const text = [
-      '✅ *MaloneX session generated successfully*',
-      '',
-      `SESSION=${session.sessionId}`,
-      '',
-      'Set this as the SESSION environment variable of your MaloneX bot.',
-      'Keep it private - anyone holding this ID can access your WhatsApp account.',
-    ].join('\n');
-    for (let attempt = 1; attempt <= config.deliveryAttempts; attempt++) {
-      try {
-        const send = sock.sendMessage(sock.user.id, { text });
-        send.catch(() => {}); // a raced-out rejection must not raise unhandled
-        // Bound each attempt so a hung socket cannot stall the cleanup.
-        await Promise.race([
-          send,
-          new Promise((_, rej) => setTimeout(() => rej(new Error('delivery timed out')), 20000)),
-        ]);
-        session.delivered = true;
-        session.sessionId = null; // delivered: scrub from memory - it lives only in WhatsApp now
-        this.log(session, 'session id sent to the linked account (value never logged)');
+    const selfJid = jidNormalizedUser(sock.user.id); // strip the device suffix
+    this.log(session, 'delivery destination: authenticated self account, device suffix stripped');
+    const tracker = makeAckTracker(sock);
+    try {
+      // 1. Channel probe: a harmless message with no credential material.
+      //    Credentials are withheld until the user's device acknowledges it.
+      const probeText = '✅ *MaloneX*: link verified - your session ID will arrive in this chat in a few seconds.';
+      const probe = await this.sendAndAwaitAck(session, sock, selfJid, probeText, tracker, 'probe');
+      if (probe !== 'acked') {
+        session.delivered = false;
+        session.deliveryNote = 'The delivery channel test message was not acknowledged by your WhatsApp - no session was sent. Use the retry button.';
+        this.deliveryStats.failed += 1;
+        this.log(session, `probe not acknowledged (${probe}) - credential delivery withheld`);
         return;
-      } catch (e) {
-        this.log(session, `delivery attempt ${attempt}/${config.deliveryAttempts} failed: ${String(e?.message || e).slice(0, 120)}`);
+      }
+
+      // 2. The credential message, with bounded send retries. A send that was
+      //    accepted but not acknowledged is NOT resent automatically (it may
+      //    still land) - the user decides via the retry button.
+      const text = [
+        '✅ *MaloneX session generated successfully*',
+        '',
+        `SESSION=${session.sessionId}`,
+        '',
+        'Set this as the SESSION environment variable of your MaloneX bot.',
+        'Keep it private - anyone holding this ID can access your WhatsApp account.',
+      ].join('\n');
+      let verdict = 'no-ack';
+      for (let attempt = 1; attempt <= config.deliveryAttempts; attempt++) {
+        verdict = await this.sendAndAwaitAck(session, sock, selfJid, text, tracker, `session send ${attempt}/${config.deliveryAttempts}`);
+        if (verdict !== 'error') break; // no-ack: never resend (duplicate risk)
         if (attempt < config.deliveryAttempts) await sleep(2000);
       }
+      if (verdict === 'acked') {
+        session.delivered = true;
+        session.sessionId = null; // delivered: scrub from memory - it lives only in WhatsApp now
+        this.log(session, 'session delivered AND acknowledged - value scrubbed from memory');
+        return;
+      }
+      session.delivered = false;
+      this.deliveryStats.failed += 1;
+      session.deliveryNote = verdict === 'no-ack'
+        ? 'The session message was sent but its delivery was not acknowledged in time - no success is claimed. Use the retry button.'
+        : 'Automatic WhatsApp delivery failed - use the retry button. Your session ID was never shown on this page.';
+      this.log(session, `delivery failed (${verdict}) - value kept in memory for bounded retry (never logged, never sent to the browser)`);
+    } finally {
+      tracker.stop();
     }
-    session.delivered = false;
-    session.deliveryNote = 'Automatic WhatsApp delivery failed - use the retry button. Your session ID was never shown on this page.';
-    this.log(session, 'delivery failed after retries - value kept in memory for bounded retry (never logged, never sent to the browser)');
   }
 
   // Manual retry after a failed automatic delivery. The response carries
@@ -427,6 +524,7 @@ export class PairingManager {
     if (session.status !== 'ready') throw Object.assign(new Error('nothing to redeliver for this pairing'), { status: 409 });
     if (session.delivered === true) return { ok: true, delivered: true, deliveryNote: null };
     if (session.delivered === 'skipped') return { ok: true, delivered: 'skipped', deliveryNote: session.deliveryNote };
+    if (session.delivered === null) return { ok: true, delivered: null, deliveryNote: 'A delivery attempt is already in progress - wait a few seconds.' };
     if ((session.redeliverCount || 0) >= config.redeliverMax) {
       throw Object.assign(new Error('too many delivery retries - pair again for a fresh session'), { status: 429 });
     }

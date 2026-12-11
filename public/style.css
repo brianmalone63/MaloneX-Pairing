@@ -352,6 +352,14 @@ input#phone:focus {
 }
 .delivery-note.pending { color: var(--muted, #9AA4B2); border-color: var(--line); }
 .delivery-note.hidden { display: none; }
+.delivery-detail {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--muted);
+}
+.delivery-detail:empty { display: none; }
 /* ---------- delivery status / success cards ---------- */
 .success-mark {
   width: 48px;

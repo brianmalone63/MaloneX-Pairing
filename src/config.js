@@ -53,6 +53,9 @@ export const config = {
   // session value stays in server memory (never on the page) until a retry
   // succeeds or the TTL drop scrubs it.
   redeliverMax: int(process.env.SESSION_REDELIVER_MAX, 3),
+  // How long to wait for the recipient device's delivery acknowledgement
+  // (status >= DELIVERY_ACK) before a send is treated as not delivered.
+  deliveryAckTimeoutMs: int(process.env.DELIVERY_ACK_TIMEOUT_MS, 15000),
   maxReconnects: 6,
   publicPath: path.join(ROOT, 'public'),
 };

@@ -34,6 +34,7 @@ app.get('/health', (req, res) => {
     uptime: process.uptime(),
     activePairings: manager.activeCount,
     codeEngine: manager.healthSummary(), // secret-free diagnostics
+    delivery: manager.deliveryStats,     // secret-free delivery evidence counters
   });
 });
 

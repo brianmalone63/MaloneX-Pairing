@@ -87,23 +87,43 @@ Statuses: `connecting` → `waiting` → `connected` → `ready`, or `failed` /
 
 After a successful pairing the backend sends the session ID as a private
 WhatsApp message to the **linked account itself** (its "Message yourself"
-chat) - the destination is the authenticated identity reported by the socket,
-never a number typed into a form. For pairing-code mode the identity must
-match the requested number; on mismatch the auto-send is skipped.
+chat). The destination is the authenticated identity reported by the socket,
+passed through `jidNormalizedUser` first - the raw id carries a device
+suffix (`user:NN@s.whatsapp.net`) and messages addressed to it are routed to
+that single companion device only, so the phone never shows them even though
+the send resolves. For pairing-code mode the identity must match the
+requested number; on mismatch the auto-send is skipped.
+
+**Success requires proof, not optimism:**
+
+1. A harmless probe message ("link verified - your session ID will arrive in
+   this chat") is sent first. Credentials are withheld until the user's
+   device acknowledges it (WhatsApp delivery ack, `messages.update` with
+   status >= DELIVERY_ACK).
+2. The credential message is sent next; `delivered=true` is set only when
+   ITS acknowledgement arrives (default window 15s,
+   `DELIVERY_ACK_TIMEOUT_MS`). A resolved `sendMessage` promise alone means
+   the server accepted the message - it is never treated as delivery.
+3. A send that was accepted but not acknowledged is not resent
+   automatically (it may still land) - the user decides via Retry.
 
 **The session value never reaches the browser.** The API payload carries no
-session field in any state; once delivery is confirmed the value is scrubbed
-from server memory. The website shows a confirmation only:
+session field in any state; once delivery is acknowledged the value is
+scrubbed from server memory. The website shows a confirmation only:
 
-- Confirmed delivery: "SESSION DELIVERED SUCCESSFULLY - Your MaloneX session
+- Verified delivery: "SESSION DELIVERED SUCCESSFULLY - Your MaloneX session
   ID has been sent to your WhatsApp. Check your messages."
 - Pending: a neutral "Sending your session ID to your WhatsApp..." status.
-- Failed: an honest failure note plus a bounded "Retry delivery" button
+- Failed: "SESSION DELIVERY FAILED - PLEASE TRY AGAIN." plus the specific
+  backend note and a bounded "Retry delivery" button
   (`POST /api/pair/:id/redeliver`, status-only response, max 3 manual
   retries). No success message is ever faked, and no session text or copy
   button exists on the page.
-- Automatic sends retry up to 3 times per attempt; the session value is
-  never logged, and an undelivered value expires from memory (TTL drop).
+- `/health` exposes secret-free evidence counters:
+  `delivery.accepted` (server acceptance), `delivery.acknowledged` (device
+  acknowledgements), `delivery.failed`.
+- The session value is never logged, and an undelivered value expires from
+  memory (TTL drop).
 - `AUTO_SEND_SESSION=0` disables the feature (page reports it honestly,
   still without exposure); `SESSION_DELIVERY_ATTEMPTS` and
   `SESSION_REDELIVER_MAX` bound the automatic and manual retries.

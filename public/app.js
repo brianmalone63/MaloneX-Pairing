@@ -19,7 +19,8 @@
     btnCopyCode: $('btn-copy-code'),
     qrBox: $('qr-box'), qrImg: $('qr-img'),
     successCard: $('success-card'), deliveryCard: $('delivery-card'),
-    deliveryNote: $('delivery-note'), retryBtn: $('btn-retry-delivery'),
+    deliveryNote: $('delivery-note'), deliveryDetail: $('delivery-detail'),
+    retryBtn: $('btn-retry-delivery'),
     steps: $('steps'), year: $('year'),
   };
 
@@ -76,9 +77,13 @@
     els.deliveryNote.textContent = text;
     els.deliveryNote.className = `delivery-note ${kind}`;
   };
+  const showDeliveryDetail = (text) => {
+    els.deliveryDetail.textContent = text || '';
+  };
   const hideDelivery = () => {
     els.deliveryNote.textContent = '';
     els.deliveryNote.className = 'delivery-note hidden';
+    els.deliveryDetail.textContent = '';
   };
 
   // ---------- tabs ----------
@@ -253,8 +258,8 @@
         setBusy(false);
         els.codeBox.classList.add('hidden');
         els.qrBox.classList.add('hidden');
-        // The session ID itself never reaches the browser. On confirmed
-        // delivery: clean success card. Otherwise: honest status + retry.
+        // The session ID itself never reaches the browser. Success is shown
+        // ONLY for backend-verified (device-acknowledged) delivery.
         if (data.delivered === true) {
           els.deliveryCard.classList.add('hidden');
           els.successCard.classList.remove('hidden');
@@ -265,9 +270,15 @@
         } else if (data.delivered === false || data.delivered === 'skipped') {
           els.successCard.classList.add('hidden');
           els.deliveryCard.classList.remove('hidden');
-          els.status.textContent = 'Sending to WhatsApp';
+          els.status.textContent = data.delivered === false ? 'Delivery failed' : 'Sending to WhatsApp';
           els.retryBtn.classList.toggle('hidden', data.delivered === 'skipped');
-          showDelivery(data.deliveryNote || 'Automatic WhatsApp delivery failed - use the retry button.', 'warn');
+          if (data.delivered === false) {
+            showDelivery('SESSION DELIVERY FAILED — PLEASE TRY AGAIN.', 'warn');
+            showDeliveryDetail(data.deliveryNote || 'Automatic WhatsApp delivery failed.');
+          } else {
+            showDelivery(data.deliveryNote || 'Automatic delivery is not available for this pairing.', 'warn');
+            showDeliveryDetail('');
+          }
           stopPolling();
         } else {
           readyPolls++;
@@ -276,6 +287,7 @@
           els.retryBtn.classList.add('hidden');
           els.status.textContent = 'Sending to WhatsApp';
           showDelivery('Sending your session ID to your WhatsApp...', 'pending');
+          showDeliveryDetail('');
           if (readyPolls > 45) { // ~90s without a verdict: offer the retry path
             els.retryBtn.classList.remove('hidden');
             showDelivery('Delivery is taking unusually long - try again, or pair afresh.', 'warn');
@@ -323,12 +335,21 @@
         els.status.textContent = 'Delivered';
         hideDelivery();
         showMsg('Check your WhatsApp for the session ID.', true);
+      } else if (data.delivered === false) {
+        els.retryBtn.classList.remove('hidden');
+        showDelivery('SESSION DELIVERY FAILED — PLEASE TRY AGAIN.', 'warn');
+        showDeliveryDetail(data.deliveryNote || '');
+      } else if (data.delivered === 'skipped') {
+        els.retryBtn.classList.add('hidden');
+        showDelivery(data.deliveryNote || 'Automatic delivery is not available for this pairing.', 'warn');
+        showDeliveryDetail('');
       } else {
-        els.retryBtn.classList.toggle('hidden', data.delivered === 'skipped');
-        showDelivery(data.deliveryNote || 'Delivery failed - try again.', 'warn');
+        showDelivery('Still sending - wait a few seconds.', 'pending');
+        showDeliveryDetail('');
       }
     } catch (e) {
-      showDelivery(e.message || 'Could not reach the server - try again.', 'warn');
+      showDelivery('SESSION DELIVERY FAILED — PLEASE TRY AGAIN.', 'warn');
+      showDeliveryDetail(e.message || 'Could not reach the server.');
     } finally {
       els.retryBtn.disabled = false;
       els.retryBtn.textContent = 'Retry delivery';
