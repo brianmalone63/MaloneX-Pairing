@@ -105,8 +105,45 @@ Statuses: `connecting` → `waiting` → `connected` → `ready`, or `failed` /
 - Keep the deployment behind HTTPS - the copy button uses the async
   clipboard API on secure contexts, with a fallback elsewhere.
 
+## Technical reference study (Gifted-Session)
+
+Studied end to end (pairing-code flow, QR flow, session encode/decode, long/
+short formats, DB store, API, lifecycle, error handling). Workflow-level
+reference only - no code, branding or formats were copied.
+
+**Adopted (already reflected in this engine):**
+
+- A short stabilization pause after the socket's QR event before the first
+  pairing-code request (reference uses ~2s; this engine: 1.5s, env-tunable).
+- Explicit `connectTimeoutMs` / `keepAliveIntervalMs` and history/presence
+  disabled on pairing sockets (this engine goes further: 120s/10s vs the
+  reference's 60s/30s).
+- Listeners attached before any async work; no reconnect after `open`;
+  flag-guarded cleanup so folders are removed exactly once.
+
+**Deliberately not adopted, and why:**
+
+- `GIFTED~` gzip+base64 session format: MaloneX's loader decodes
+  `base64 -> JSON` directly and would reject gzip data; the plain
+  `base64(creds.json)` contract above stays. A `MaloneX~` prefix would also
+  be tolerated by the loader but adds nothing, so none is emitted.
+- Short-session store (MongoDB/PostgreSQL short ID -> session string): not
+  needed for compatibility. Requirements if it were ever wanted: a database
+  URL (`DATABASE_URL`), TLS against a managed DB, the short ID treated as a
+  bearer credential (fetch endpoint rate-limited and ideally behind the
+  same auth as the pairing page), an expiry/TTL job, and the acceptance
+  that MaloneX's bot loader needs no DB at all - so this would add an
+  infrastructure dependency purely for shorter strings.
+- Public `GET /session/:id` endpoint: returns full credentials to anyone
+  holding the ID; this project keeps delivery on the pairing page only.
+- Session delivery as a WhatsApp message to the paired account, and the
+  reference's promo group auto-join: out of scope for a session tool.
+- The reference's QR page renders one QR without rotation and reconnects
+  unbounded on close (10s loop); this engine auto-rotates refs on one
+  socket and caps reconnects with backoff.
+
 ## Attribution and license
 
 Original implementation for MaloneX. The pairing workflow was studied from
-the open-source Toxic-Pairing-XD project (workflow-level reference only; no
-code or branding reused). MIT - see `LICENSE`.
+the open-source Toxic-Pairing-XD and Gifted-Session projects (workflow-level
+references only; no code, formats or branding reused). MIT - see `LICENSE`.
