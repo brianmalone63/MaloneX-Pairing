@@ -148,10 +148,12 @@ export class PairingManager {
       // socket may ever request a pairing code again; finishing = mutex so a
       // post-link rebuild cannot run a second concurrent finalize/delivery;
       // socketOpen = the current socket is actually connected (delivery waits
-      // for it instead of racing a dying one).
+      // for it instead of racing a dying one); socketOpenAt = when it opened,
+      // so sends wait out the post-link 515 settle window.
       linked: false,
       finishing: false,
       socketOpen: false,
+      socketOpenAt: 0,
       channelVerified: false, // probe acknowledged at least once on this session
       regenCount: 0,
       sock: null,
@@ -196,6 +198,7 @@ export class PairingManager {
     session.sock = sock;
     session.registered = registered;
     session.socketOpen = false; // per-socket state; 'open' sets it, 'close' clears it
+    session.socketOpenAt = 0;
     session.codeSocketDone = false; // one code-request burst per socket
     session.saveCreds = saveCreds;  // flush pairing state right after a code is issued
 
@@ -303,6 +306,7 @@ export class PairingManager {
     const connection = update.connection;
     if (connection === 'open') {
       session.socketOpen = true;
+      session.socketOpenAt = Date.now();
       // 'open' only fires for a fully authenticated link: the pairing has
       // COMPLETED. From here on no socket of this session may ever request
       // a pairing code again, and creds are force-flushed immediately so a
@@ -363,16 +367,19 @@ export class PairingManager {
     }, delay);
   }
 
-  // Wait until the session's CURRENT socket is actually open. The post-link
-  // 515 restart lands seconds after 'open'; sending credentials into that
-  // closing socket is exactly how a send gets swallowed. A rebuild re-opens
-  // within a few seconds, so waiting (not failing) is the correct move.
-  // NOTE: only called from finishSuccess AFTER session.finished was set -
-  // the finished flag must not influence the wait here.
+  // Wait until the session's CURRENT socket is actually open AND has been
+  // open long enough to be past the post-link 515 restart window (the 515
+  // lands seconds after 'open'; a probe sent inside that window is accepted
+  // but the device never renders it - production evidence: accepted=1,
+  // acknowledged=0). If a close lands during the settle, the wait loops
+  // onto the rebuilt socket, which is stable. NOTE: only called from
+  // finishSuccess AFTER session.finished was set - the finished flag must
+  // not influence the wait here.
   async waitForStableSocket(session, capMs = 30000) {
     const deadline = Date.now() + capMs;
     while (Date.now() < deadline) {
-      if (session.socketOpen && session.sock) return true;
+      const openFor = Date.now() - (session.socketOpenAt || 0);
+      if (session.socketOpen && session.sock && openFor >= config.postLinkSettleMs) return true;
       await sleep(500);
     }
     return false;

@@ -61,6 +61,13 @@ export const config = {
   // between link and credential send; a freshly linked device can swallow
   // messages sent instantly after the probe.
   deliveryStabilizeMs: int(process.env.DELIVERY_STABILIZE_MS, 3000),
+  // Minimum time the CURRENT socket must have been open before any message
+  // is sent. WhatsApp fires the 515 restart seconds after a successful
+  // link; a probe sent inside that window is accepted but never rendered
+  // (production evidence: accepted=1 acknowledged=0). Waiting out the
+  // settle window means the send happens either on a socket that survived
+  // the restart or on the rebuilt one.
+  postLinkSettleMs: int(process.env.POST_LINK_SETTLE_MS, 3000),
   // Regenerations allowed per pairing session (each one triggers a new
   // device-link notification on the phone, so it must not be unbounded).
   regenerateMax: int(process.env.SESSION_REGENERATE_MAX, 3),

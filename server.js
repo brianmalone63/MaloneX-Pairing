@@ -99,6 +99,27 @@ const server = app.listen(config.port, () => {
   console.log(`MaloneX Pairing running on port ${config.port}`);
 });
 
+// Render's proxy reuses client connections for longer than Node's default
+// 5s keepAliveTimeout. A browser request that lands on a keep-alive
+// connection Node just closed dies with TypeError: Failed to fetch - the
+// intermittent connectivity failure reported on 2026-12-11. Keep Node's
+// keep-alive window LONGER than the proxy's (Render's recommended fix).
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
+// A stray rejection (Baileys internals, timers) must never kill the
+// process mid-pairing: a dead process is what turns every in-flight
+// browser request into "Failed to fetch". Log secret-free details and
+// keep serving. A genuinely corrupted state (uncaughtException) exits -
+// Render restarts it automatically.
+process.on('unhandledRejection', (reason) => {
+  console.log(`[server] unhandled rejection (service kept alive): ${String(reason?.message || reason).slice(0, 200)}`);
+});
+process.on('uncaughtException', (err) => {
+  console.log(`[server] uncaught exception (restarting): ${String(err?.message || err).slice(0, 200)}`);
+  setTimeout(() => process.exit(1), 1000);
+});
+
 const shutdown = (signal) => {
   console.log(`[server] ${signal} - shutting down`);
   manager.shutdown();

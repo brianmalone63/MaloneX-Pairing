@@ -33,6 +33,32 @@
 
   els.year.textContent = String(new Date().getFullYear());
 
+  // ---------- API helper: network vs pairing failures ----------
+  // A raw "Failed to fetch" is a TRANSPORT failure (the user's connection
+  // dropped, or the Render instance is asleep/restarting) - not a WhatsApp
+  // pairing failure. It gets its own message and an automatic retry; API
+  // failures surface the server's honest error text verbatim.
+  const NETWORK_MSG = 'Cannot reach the MaloneX server - your connection dropped, or the server is waking up after being idle. Retrying automatically...';
+  const apiFetch = async (url, options = {}, { timeoutMs = 30000, retries = 0 } = {}) => {
+    for (let attempt = 0; ; attempt++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: ctrl.signal });
+      } catch (e) {
+        const isNetwork = e && (e.name === 'AbortError' || e instanceof TypeError);
+        if (!isNetwork || attempt >= retries) {
+          const err = new Error(NETWORK_MSG);
+          err.network = true;
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 4000)); // give the server time to wake
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  };
+
   // ---------- system online chip ----------
   const setSys = (ok) => {
     els.sys.classList.toggle('online', ok);
@@ -41,7 +67,7 @@
   };
   const checkHealth = async () => {
     try {
-      const res = await fetch('/health', { cache: 'no-store' });
+      const res = await apiFetch('/health', { cache: 'no-store' }, { timeoutMs: 15000 });
       setSys(res.ok);
     } catch { setSys(false); }
   };
@@ -166,11 +192,13 @@
     setBusy(true);
     setStatus('connecting');
     try {
-      const res = await fetch('/api/pair', {
+      // Transport failures (idle wake-up, dropped connection) are retried
+      // automatically before the user ever sees an error.
+      const res = await apiFetch('/api/pair', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pairMode === 'code' ? { mode: 'code', number } : { mode: 'qr' }),
-      });
+      }, { timeoutMs: 45000, retries: 2 });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not start the pairing session');
       sessionId = data.id;
@@ -196,7 +224,7 @@
     if (!sessionId || els.btnRegen.disabled) return;
     els.btnRegen.disabled = true;
     try {
-      const res = await fetch(`/api/pair/${sessionId}/regenerate`, { method: 'POST' });
+      const res = await apiFetch(`/api/pair/${sessionId}/regenerate`, { method: 'POST' }, { timeoutMs: 30000, retries: 1 });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not generate a new code');
       els.codeBox.classList.add('hidden');
@@ -214,14 +242,33 @@
     if (!sessionId) return;
     let data;
     try {
-      const res = await fetch(`/api/pair/${sessionId}`, { cache: 'no-store' });
+      const res = await apiFetch(`/api/pair/${sessionId}`, { cache: 'no-store' }, { timeoutMs: 15000 });
       data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Session lookup failed');
+      if (!res.ok) {
+        // A server ANSWER (e.g. 404 after a restart) is final for this
+        // session; only transport failures are worth tolerating below.
+        const err = new Error(
+          res.status === 404
+            ? 'This pairing is no longer active on the server (the service restarted or it expired) - start a new pairing.'
+            : (data.error || 'Session lookup failed')
+        );
+        err.network = false;
+        throw err;
+      }
       pollFailures = 0; // one success clears the transient-error counter
     } catch (e) {
-      // Mobile networks drop requests; tolerate a few before giving up.
+      if (!e.network) {
+        // Server-side, final answer - stop with the honest reason.
+        setStatus('failed');
+        showMsg(e.message);
+        stopPolling();
+        setBusy(false);
+        return;
+      }
+      // Transport failure: mobile networks drop requests and an idle Render
+      // instance takes ~20-60s to wake. Tolerate a stretch before giving up.
       pollFailures++;
-      if (pollFailures >= 4) {
+      if (pollFailures >= 6) {
         setStatus('failed');
         showMsg(e.message || 'Lost contact with the pairing server.');
         stopPolling();
@@ -326,7 +373,7 @@
     els.retryBtn.disabled = true;
     els.retryBtn.textContent = 'Retrying...';
     try {
-      const res = await fetch(`/api/pair/${sessionId}/redeliver`, { method: 'POST' });
+      const res = await apiFetch(`/api/pair/${sessionId}/redeliver`, { method: 'POST' }, { timeoutMs: 45000, retries: 1 });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not retry delivery');
       if (data.delivered === true) {
