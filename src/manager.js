@@ -1,29 +1,36 @@
 // PairingManager - one WhatsApp pairing attempt per session, one socket per
 // session, torn down cleanly on every exit path.
 //
-// Library note (evidence-backed, 2026-12): this service originally ran on
-// the github:xhclintohn/Baileys#test fork. On that fork, sends from the
-// freshly linked pairing socket were ACCEPTED by the server (sendMessage
-// resolved, /health accepted=1 failed=0) but never rendered on the phone -
-// twice, across two delivery strategies. The fork's own pairing pipeline
-// (lib/Utils/pairing.js, startPairing - the code behind Toxic-MD's pairing
-// site) refuses to send from its pairing sockets and hands {sessionId,
-// userJid} to the host for delivery from an already-provisioned connection.
-// The Gifted Session reference (primary) runs upstream baileys@6.7.21 and
-// ships sessions from the pairing socket after the post-link window - in
-// production, at scale. This project therefore switched to the exact same
-// upstream pin ("@whiskeysockets/baileys": "npm:baileys@6.7.21") and keeps
-// the Gifted delivery flow. On upstream the protocol sequence after a
-// pairing-code entry is: pair-success (creds registered, NO 'open' yet) ->
-// server 515 restart -> reconnect -> 'open' fires on the re-established
-// connection -> the delivery window runs entirely on that final socket.
-// - requestPairingCode(phone, customCode?) exists upstream too (the custom
-//   code must be exactly 8 chars); re-registering the SAME code after a
-//   rebuild keeps the digits the user already saw valid.
+// Library + delivery reference (2026-12): PRIMARY reference is now
+// Toxic-Pairing-XD (github.com/xdxhclinton3/Toxic-Pairing-XD) - the working
+// backend of pairing2.toxicx.tech. It runs THIS SAME Baileys fork
+// (github:xhclintohn/Baileys#test) and ships sessions from the pairing
+// socket in production with this exact cadence: on 'open' send a "please
+// wait" notice -> 5s -> saveCreds -> 2s -> poll creds.json 10x3s -> send
+// the raw base64 value ALONE -> 3s -> confirmation note. Its JID is the
+// normalized sock.user.id (device suffix stripped) and its session format
+// is base64(creds.json) - identical to this service's encoder and to
+// MaloneX's auth/auth.js decoder.
+//
+// History that matters (why the library is what it is):
+// - On this fork, MaloneX-era code waited 50s post-link and sent a branded
+//   multi-line message: server ACCEPTED the send (page showed success) but
+//   the phone never rendered it (production: accepted=1, failed=0, chat
+//   empty). The fork's own startPairing pipeline never sends from pairing
+//   sockets - it hands {sessionId, userJid} to a host for delivery from a
+//   provisioned connection.
+// - A switch to upstream baileys@6.7.21 (Gifted Session's pin) made sends
+//   outright FAIL (production: accepted=0, failed=4) - that release's stale
+//   WaWeb version is the prime suspect.
+// - Toxic-Pairing-XD proves the FORK delivers from the pairing socket when
+//   the reference cadence is used: immediate notice first, short waits,
+//   raw-value message. This service now mirrors that sequence exactly
+//   (constants TOXIC_* below), keeping MaloneX's number-match guard,
+//   bounded retries, honest failure reporting and security model.
+// - requestPairingCode(phone, customCode?) exists on the fork; re-register
+//   the SAME code after a socket rebuild keeps the digits the user saw.
 // - After 'open', creds.json needs a moment to be flushed; poll before
-//   encoding. Encode = base64(creds.json) - byte-for-byte the same shape as
-//   the fork's buildSessionId() and what MaloneX's auth/auth.js decoder
-//   accepts.
+//   encoding. Encode = base64(creds.json).
 //
 // Privacy rules enforced here: the session ID is held in memory only, never
 // logged; temp auth folders are deleted the moment the session ID is built;
@@ -37,6 +44,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   DisconnectReason,
   jidNormalizedUser,
@@ -47,6 +55,25 @@ import { readCredsFromFolder, encodeSessionId, looksRegistered } from './encoder
 const silentLogger = pino({ level: 'silent' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (id) => String(id).slice(0, 8);
+
+// Toxic-Pairing-XD reference timing (pair.js / qr.js, connection==='open'
+// branch): notice -> 5s -> saveCreds -> 2s -> poll 10x3s -> send. These are
+// the reference's exact constants, not invented values.
+const TOXIC_PRE_SEND_DELAY_MS = 5000;
+const TOXIC_POST_SAVE_DELAY_MS = 2000;
+const TOXIC_POLL_INTERVAL_MS = 3000;
+const TOXIC_FOLLOWUP_DELAY_MS = 3000;
+// Reference messages rebranded for MaloneX (Toxic wording, MaloneX identity).
+const LINK_NOTICE_TEXT = [
+  'MALONEX PAIRING',
+  '',
+  "You're now connected to MaloneX Pairing. Please wait a moment while we generate your session ID - it will be sent shortly here.",
+].join('\n');
+const FOLLOWUP_TEXT = [
+  'MALONEX SESSION CONNECTED ✅',
+  '',
+  'The long code above is your MaloneX session ID. Copy and store it safely - you will need it to deploy your MaloneX bot. This ID does not expire.',
+].join('\n');
 
 // Device-level delivery acknowledgement tracker (passive evidence ONLY).
 // WhatsApp acknowledges a delivered message through 'messages.update' with
@@ -108,13 +135,25 @@ export class PairingManager {
     return n;
   }
 
+  // Toxic-Pairing-XD reference (pair.js resolveWaVersion): prefer the LIVE
+  // WhatsApp Web version, fall back to the library's own fetch, cache 1h.
+  // A stale WaWeb version is the prime suspect for outright send failures on
+  // upstream baileys@6.7.21 (production counters: accepted=0, failed=4).
   async getBaileysVersion() {
     if (this.version && Date.now() - this.versionAt < 60 * 60 * 1000) return this.version;
+    try {
+      const live = await fetchLatestWaWebVersion();
+      if (live?.isLatest && Array.isArray(live.version) && live.version.length >= 3) {
+        this.version = live.version;
+        this.versionAt = Date.now();
+        return this.version;
+      }
+    } catch {}
     try {
       const res = await fetchLatestBaileysVersion();
       if (Array.isArray(res?.version) && res.version.length >= 3) this.version = res.version;
     } catch {
-      // network hiccup - the fork's built-in default version is fine
+      // network hiccup - the library's built-in default version is fine
     }
     this.versionAt = Date.now();
     return this.version;
@@ -196,6 +235,8 @@ export class PairingManager {
     const { state, saveCreds } = await useMultiFileAuthState(session.authFolder);
     const version = await this.getBaileysVersion();
 
+    const registered = looksRegistered(state.creds);
+    session.registered = registered;
     const sock = makeWASocket({
       version: version || undefined,
       auth: {
@@ -208,10 +249,10 @@ export class PairingManager {
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 30000,
       defaultQueryTimeoutMs: 60000,
-      // Fresh pairings present as WhatsApp Web on Ubuntu (required for
-      // pairing-code registration); the SAME identity is reused across
-      // reconnects (Gifted reference: one browser declaration per flow).
-      browser: Browsers.ubuntu('Chrome'),
+      // Toxic-Pairing-XD reference identity: fresh pairings present as
+      // WhatsApp Web on Ubuntu (required for pairing-code registration); a
+      // reconnected REGISTERED session uses plain Android Chrome.
+      browser: registered ? ['Chrome', 'Android', '15'] : Browsers.ubuntu('Chrome'),
       logger: silentLogger,
     });
     session.sock = sock;
@@ -373,18 +414,6 @@ export class PairingManager {
   // but the device never renders it - production evidence: accepted=1,
   // acknowledged=0). If a close lands during the settle, the wait loops
   // onto the rebuilt socket, which is stable. NOTE: only called from
-  // finishSuccess AFTER session.finished was set - the finished flag must
-  // not influence the wait here.
-  async waitForStableSocket(session, capMs = 30000) {
-    const deadline = Date.now() + capMs;
-    while (Date.now() < deadline) {
-      const openFor = Date.now() - (session.socketOpenAt || 0);
-      if (session.socketOpen && session.sock && openFor >= config.postLinkSettleMs) return true;
-      await sleep(500);
-    }
-    return false;
-  }
-
   // Poll creds.json until the pairing handshake has been fully flushed, then
   // encode and deliver the session ID straight to the linked WhatsApp
   // account. The value is NEVER sent to the browser - the page shows a
@@ -394,34 +423,52 @@ export class PairingManager {
   // value is scrubbed from memory; if delivery failed, the link socket stays
   // open for bounded manual retries (the user has not received the
   // credentials yet) until the TTL drop scrubs it.
+  //
+  // DELIVERY SEQUENCE = Toxic-Pairing-XD pair.js/qr.js (the primary
+  // reference - the working backend of pairing2.toxicx.tech, running the
+  // same Baileys fork as this project):
+  //   1. the moment 'open' fires: a best-effort "please wait" notice to the
+  //      linked chat (the notice the reference sends before every session);
+  //   2. delay 5s -> saveCreds -> delay 2s;
+  //   3. poll creds.json (10 x 3s) until registered;
+  //   4. encode base64(creds.json) and send the RAW VALUE ALONE as one
+  //      normal text message, then a branded confirmation note.
+  // The reference ships sessions in production with exactly this cadence on
+  // exactly this library - no long post-link settle wait, no ack gating.
   async finishSuccess(session) {
     if (session.finished || session.finishing) return;
     session.finishing = true; // mutex: the post-link 515 rebuild can re-emit 'open'
     try {
       session.status = 'connected';
-      this.log(session, 'open - waiting for credentials to flush');
-      let creds = readCredsFromFolder(session.authFolder);
-      for (let i = 0; i < 10 && !(creds && looksRegistered(creds)); i++) {
-        await sleep(2000);
-        creds = readCredsFromFolder(session.authFolder);
-      }
-      if (!creds) {
-        this.fail(session, 'could not finalize the session - try again');
-        return;
-      }
-      try {
-        session.sessionId = encodeSessionId(creds);
-      } catch (e) {
-        this.fail(session, 'session encoding failed - try again');
-        return;
-      }
-      this.log(session, `session generated (value length: ${session.sessionId.length} chars - value never logged)`);
-      session.status = 'ready';
-      session.readyAt = Date.now();
-      session.code = null; // the pairing code has done its job; never surface it again
+      this.log(session, 'open - linked; running Toxic-Pairing-XD delivery sequence');
       clearTimeout(session.timeout);
 
+      const sock = session.sock;
+      const rawJid = sock?.user?.id;
+      if (!rawJid) {
+        session.delivered = false;
+        session.deliveryNote = 'The delivery connection was lost - pair again for a fresh session.';
+        this.deliveryStats.failed += 1;
+        session.finished = true;
+        this.log(session, 'delivery withheld: connected socket reported no identity');
+        return;
+      }
+      // The destination must be the number that requested the pairing.
+      const linkedDigits = String(rawJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+      if (session.number && linkedDigits !== session.number) {
+        session.delivered = 'skipped';
+        session.deliveryNote = 'Auto-send skipped: the linked account does not match the requested number.';
+        session.finished = true;
+        this.teardownAfterDelivery(session);
+        this.log(session, 'auto-send skipped: linked identity differs from requested number (masked)');
+        return;
+      }
+
       if (!config.autoSendSession) {
+        // Delivery disabled: still finalize the session state honestly, but
+        // never touch WhatsApp (no notice, no credential message anywhere).
+        await this.buildSessionValue(session);
+        if (session.finished) return; // poll/encode failure already reported
         session.delivered = 'skipped';
         session.deliveryNote = 'Automatic WhatsApp delivery is disabled on this server.';
         session.finished = true;
@@ -430,27 +477,22 @@ export class PairingManager {
         return;
       }
 
-      // Gifted Session reference timing (routes/pair.js: 50s for code links,
-      // routes/qr.js: 10s for QR links): the freshly linked multidevice
-      // session needs this window to finish initializing, and WhatsApp's
-      // mandatory 515 restart lands inside it. Messages sent instantly after
-      // linking are accepted by the server but never rendered (production
-      // evidence: accepted=1, acknowledged=0). The page already shows the
-      // honest "Sending to WhatsApp..." state while this wait runs.
-      const delayMs = session.mode === 'qr' ? config.postLinkSendDelayQrMs : config.postLinkSendDelayCodeMs;
-      this.log(session, `waiting ${delayMs / 1000}s post-link (Gifted reference timing) before sending`);
-      await sleep(delayMs);
-      // Then require a socket that is actually open: if the 515 restart
-      // closed the original one, the rebuild re-opens within seconds.
-      const stable = await this.waitForStableSocket(session, 30000);
-      if (!stable) {
-        session.delivered = false;
-        session.deliveryNote = 'The WhatsApp connection did not stabilize after linking - use the retry button.';
-        this.deliveryStats.failed += 1;
-        session.finished = true;
-        this.log(session, 'delivery withheld: connection never stabilized');
-        return;
-      }
+      // Step 1: the immediate "please wait" notice (Toxic step 1). Best
+      // effort - the reference swallows failures here and so do we.
+      const selfJid = jidNormalizedUser(rawJid);
+      this.log(session, 'delivery destination: authenticated self account, device suffix stripped');
+      await this.sendMessageVerified(session, sock, selfJid, LINK_NOTICE_TEXT, null, 'link notice', { countStat: false });
+
+      // Step 2: delay 5s -> flush creds -> delay 2s (Toxic steps 2-3).
+      await sleep(TOXIC_PRE_SEND_DELAY_MS);
+      try { await session.saveCreds?.(); } catch {}
+      await sleep(TOXIC_POST_SAVE_DELAY_MS);
+
+      // Step 3: poll creds.json until registered + encode (Toxic step 4).
+      const value = await this.buildSessionValue(session);
+      if (!value || session.finished) return; // failure already reported
+
+      // Step 4: deliver (Toxic step 5-6: raw value, then confirmation note).
       await this.deliverSessionToSelf(session);
       session.finished = true; // terminal only after the delivery verdict
       if (session.delivered === true || session.delivered === 'skipped') {
@@ -462,6 +504,33 @@ export class PairingManager {
     }
   }
 
+  // Shared tail of finishSuccess: poll creds.json until the pairing
+  // handshake has been fully flushed (Toxic reference: 10 x 3s), then encode
+  // base64(creds.json). Sets status='ready' and returns the value, or
+  // reports the failure and returns null.
+  async buildSessionValue(session) {
+    let creds = readCredsFromFolder(session.authFolder);
+    for (let i = 0; i < 10 && !(creds && looksRegistered(creds)); i++) {
+      await sleep(TOXIC_POLL_INTERVAL_MS);
+      creds = readCredsFromFolder(session.authFolder);
+    }
+    if (!creds) {
+      this.fail(session, 'could not finalize the session - try again');
+      return null;
+    }
+    try {
+      session.sessionId = encodeSessionId(creds);
+    } catch (e) {
+      this.fail(session, 'session encoding failed - try again');
+      return null;
+    }
+    this.log(session, `session generated (value length: ${session.sessionId.length} chars - value never logged)`);
+    session.status = 'ready';
+    session.readyAt = Date.now();
+    session.code = null; // the pairing code has done its job; never surface it again
+    return session.sessionId;
+  }
+
   // Close the link socket, delete the temp folder and release the number
   // lock once delivery has reached a terminal outcome.
   teardownAfterDelivery(session) {
@@ -470,19 +539,20 @@ export class PairingManager {
     if (session.number) this.numberLocks.delete(session.number);
   }
 
-  // Send one text message to jid and verify the SEND (Gifted Session
-  // reference semantics, routes/pair.js lines 148-161): the sendMessage
-  // promise resolving means WhatsApp's server accepted the message - that
-  // is the delivery evidence the reference ships sessions on, with up to N
-  // attempts retried ONLY when the call itself throws. Device
-  // acknowledgements are tracked passively (evidence in logs/stats) and
-  // never gate success: messages sent to the account's OWN chat do not
-  // generate device receipts, so the old ack gate withheld every delivery
-  // (production counters: accepted=1, acknowledged=0, failed=1 across all
-  // real attempts). A send is never attempted on a socket that is not open
-  // (bail fast instead of hanging for the timeout). Never logs or returns
-  // the message text. Returns 'sent' | 'error'.
-  async sendMessageVerified(session, sock, jid, text, tracker, label) {
+  // Send one text message to jid and verify the SEND (Toxic-Pairing-XD /
+  // Gifted Session reference semantics): the sendMessage promise resolving
+  // means WhatsApp's server accepted the message - that is the delivery
+  // evidence the references ship sessions on. Device acknowledgements are
+  // tracked passively (evidence in logs/stats) and never gate success:
+  // messages sent to the account's OWN chat do not generate device
+  // receipts, so an ack gate would withhold every delivery. A send is never
+  // attempted on a socket that is not open (bail fast instead of hanging
+  // for the timeout). Never logs or returns the message text.
+  // opts.countStat: increment deliveryStats.accepted (session sends only -
+  // notices and follow-up notes are not session deliveries).
+  // Returns 'sent' | 'error'.
+  async sendMessageVerified(session, sock, jid, text, tracker, label, opts = {}) {
+    const countStat = opts.countStat !== false;
     if (!session.socketOpen || session.sock !== sock) {
       this.log(session, `${label}: socket not open (post-link restart in progress) - send deferred`);
       return 'error';
@@ -511,7 +581,7 @@ export class PairingManager {
       this.log(session, `${label}: send returned no message key - treating as failure`);
       return 'error';
     }
-    this.deliveryStats.accepted += 1;
+    if (countStat) this.deliveryStats.accepted += 1;
     this.log(session, `${label}: sent and accepted by server (key=${short(keyId)})`);
     return 'sent';
   }
@@ -521,10 +591,11 @@ export class PairingManager {
   // socket itself (sock.user.id), passed through jidNormalizedUser FIRST:
   // the raw id carries a device suffix (user:NN@s.whatsapp.net) and messages
   // addressed to it are routed to that single companion device only - the
-  // phone never shows them, even though the send resolves. For code mode the
-  // identity must match the requested number, otherwise the auto-send is
-  // skipped. Gifted-style delivery: ONE credential message with the FULL,
-  // untruncated session value, retried only on send errors (never resent
+  // phone never shows them, even though the send resolves. Toxic-Pairing-XD
+  // reference message shape (pair.js step 5-6): ONE plain text message with
+  // the FULL, untruncated session value ALONE (the bot decoder and every
+  // user workflow read "the long code above"), followed after 3s by a
+  // branded confirmation note - retried only on send errors (never resent
   // after a confirmed send - duplicate risk). The value is never logged
   // (length only) and is scrubbed from memory once delivered.
   async deliverSessionToSelf(session) {
@@ -544,7 +615,6 @@ export class PairingManager {
       return;
     }
     const selfJid = jidNormalizedUser(sock.user.id); // strip the device suffix
-    this.log(session, 'delivery destination: authenticated self account, device suffix stripped');
     const tracker = makeAckTracker(sock, this.deliveryStats);
     try {
       // Integrity check before any send - a broken value fails honestly
@@ -557,28 +627,15 @@ export class PairingManager {
         this.log(session, 'credential integrity check failed (empty/short value) - nothing was sent');
         return;
       }
-      const text = [
-        'MALONEX SESSION GENERATED',
-        '',
-        'Your MaloneX session ID:',
-        '',
-        value,
-        '',
-        'Keep this credential private.',
-      ].join('\n');
-      if (!text.includes(value)) { // defensive: never send without the real value
-        session.delivered = false;
-        session.deliveryNote = 'The session message could not be built correctly - use the retry button.';
-        this.deliveryStats.failed += 1;
-        this.log(session, 'credential message build check failed - nothing was sent');
-        return;
-      }
+      // Toxic reference: the credential message is the raw value ALONE - no
+      // header, no footer, no wrapper. The integrity check above guarantees
+      // the message is exactly the value.
       this.log(session, `credential message built (value length: ${value.length} chars, never logged)`);
-      // Gifted reference cadence: retry only on send errors, brief gap
-      // between attempts, stop at the first confirmed send.
+      // Reference cadence: retry only on send errors, brief gap between
+      // attempts, stop at the first confirmed send.
       let sent = false;
       for (let attempt = 1; attempt <= config.deliveryAttempts && !sent; attempt++) {
-        const verdict = await this.sendMessageVerified(session, sock, selfJid, text, tracker, `session send ${attempt}/${config.deliveryAttempts}`);
+        const verdict = await this.sendMessageVerified(session, sock, selfJid, value, tracker, `session send ${attempt}/${config.deliveryAttempts}`);
         if (verdict === 'sent') {
           sent = true;
           break;
@@ -588,7 +645,11 @@ export class PairingManager {
       if (sent) {
         session.delivered = true;
         session.sessionId = null; // delivered: scrub from memory - it lives only in WhatsApp now
-        this.log(session, 'session sent successfully (send verified, Gifted reference semantics) - value scrubbed from memory');
+        this.log(session, 'session sent successfully (send verified) - value scrubbed from memory');
+        // Toxic reference step 6: short confirmation note 3s later, quoting
+        // that the long code above is the session ID. Best effort only.
+        await sleep(TOXIC_FOLLOWUP_DELAY_MS);
+        await this.sendMessageVerified(session, sock, selfJid, FOLLOWUP_TEXT, tracker, 'confirmation note', { countStat: false });
         return;
       }
       session.delivered = false;
