@@ -1,7 +1,8 @@
 // MaloneX Pairing - server entry.
 // Static frontend + JSON API. Same-origin only (no CORS), strict security
-// headers, per-IP rate limiting, bounded request bodies, no credential
-// material in any response except the one field the user came for.
+// headers, per-IP rate limiting, bounded request bodies. No credential
+// material in any response: the session ID is delivered only inside the
+// linked account's WhatsApp chat - the API exposes delivery status only.
 import express from 'express';
 import path from 'path';
 import { config } from './src/config.js';
@@ -64,6 +65,18 @@ app.post('/api/pair/:id/regenerate', wrap(async (req, res) => {
     res.json({ ok: true });
   } catch (e) {
     res.status(e?.status || 500).json({ error: e?.message || 'could not regenerate' });
+  }
+}));
+
+app.post('/api/pair/:id/redeliver', wrap(async (req, res) => {
+  const limit = rateLimit(`redeliver:${ipOf(req)}`, 10, config.rateLimitWindowMs);
+  if (!limit.ok) return res.status(429).json({ error: `too many retries - try again in ${limit.retryAfterSec}s` });
+  try {
+    // Status-only response: delivered flag + note, never the session value.
+    const result = await manager.redeliver(req.params.id);
+    res.json(result);
+  } catch (e) {
+    res.status(e?.status || 500).json({ error: e?.message || 'could not retry delivery' });
   }
 }));
 

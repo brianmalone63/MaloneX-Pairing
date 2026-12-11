@@ -73,20 +73,23 @@
           <ol class="steps" id="steps">
             <li><b>01</b><span>Enter your number, generate a code or QR.</span></li>
             <li><b>02</b><span>Open WhatsApp → Settings → Linked devices.</span></li>
-            <li><b>03</b><span>Link with phone number or scan, then copy your session ID.</span></li>
+            <li><b>03</b><span>Link with phone number or scan - your session ID is sent to your WhatsApp.</span></li>
           </ol>
         </div>
       </section>
 
-      <section id="session-card" class="card hidden" aria-labelledby="session-heading">
-        <div class="session-head">
-          <h2 id="session-heading">Session ID</h2>
-          <span id="session-expiry" class="pill-note"></span>
+      <section id="success-card" class="card hidden" aria-labelledby="success-heading">
+        <div class="success-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path fill="currentColor" d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"></path></svg>
         </div>
-        <div id="session-id" class="session-value" tabindex="0"></div>
-        <button id="btn-copy-session" class="btn primary" type="button">Copy session ID</button>
+        <h2 id="success-heading">SESSION DELIVERED SUCCESSFULLY</h2>
+        <p class="success-text">Your MaloneX session ID has been sent to your WhatsApp. Check your messages.</p>
+      </section>
+
+      <section id="delivery-card" class="card hidden" aria-labelledby="delivery-heading">
+        <h2 id="delivery-heading">Delivery status</h2>
         <div id="delivery-note" class="delivery-note hidden" role="status"></div>
-        <p class="hint warn">Keep it private - anyone holding it can read your chats.</p>
+        <button id="btn-retry-delivery" class="btn primary hidden" type="button">Retry delivery</button>
       </section>
     </main>
 

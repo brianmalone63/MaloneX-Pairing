@@ -83,22 +83,30 @@ Health check: `GET /health` → `{"ok":true,...}`
 Statuses: `connecting` → `waiting` → `connected` → `ready`, or `failed` /
 `expired`. Terminal states never reconnect.
 
-## Automatic WhatsApp delivery
+## Automatic WhatsApp delivery (confirmation-only website)
 
 After a successful pairing the backend sends the session ID as a private
 WhatsApp message to the **linked account itself** (its "Message yourself"
 chat) - the destination is the authenticated identity reported by the socket,
 never a number typed into a form. For pairing-code mode the identity must
-match the requested number; on mismatch the auto-send is skipped and the
-session stays available on the page.
+match the requested number; on mismatch the auto-send is skipped.
 
-- The page shows "Session ID successfully sent to your WhatsApp." only after
-  the message actually landed; on failure it says so honestly and the session
-  remains copyable on the page.
-- Delivery runs once per session (duplicate-proof), retries up to 3 times,
-  and the session value is never logged.
-- `AUTO_SEND_SESSION=0` disables the feature; `SESSION_DELIVERY_ATTEMPTS`
-  (default 3) bounds the retries.
+**The session value never reaches the browser.** The API payload carries no
+session field in any state; once delivery is confirmed the value is scrubbed
+from server memory. The website shows a confirmation only:
+
+- Confirmed delivery: "SESSION DELIVERED SUCCESSFULLY - Your MaloneX session
+  ID has been sent to your WhatsApp. Check your messages."
+- Pending: a neutral "Sending your session ID to your WhatsApp..." status.
+- Failed: an honest failure note plus a bounded "Retry delivery" button
+  (`POST /api/pair/:id/redeliver`, status-only response, max 3 manual
+  retries). No success message is ever faked, and no session text or copy
+  button exists on the page.
+- Automatic sends retry up to 3 times per attempt; the session value is
+  never logged, and an undelivered value expires from memory (TTL drop).
+- `AUTO_SEND_SESSION=0` disables the feature (page reports it honestly,
+  still without exposure); `SESSION_DELIVERY_ATTEMPTS` and
+  `SESSION_REDELIVER_MAX` bound the automatic and manual retries.
 
 ## How pairing works
 
@@ -108,21 +116,23 @@ session stays available on the page.
    point), after an `onWhatsApp` existence check. Reconnects re-register the
    **same** code so digits stay valid. QR: rendered server-side, refreshed
    automatically when stale.
-3. On `open`, credentials are polled until fully flushed, validated, encoded
-   to base64, and surfaced on the page with a copy button.
-4. If automatic delivery is on, the session ID is sent to the linked
-   account's own chat while the link socket is still open.
-5. The link socket is then closed and the temp folder deleted - your bot can
-   connect with the credentials without connection conflicts.
+3. On `open`, credentials are polled until fully flushed, validated, and
+   encoded to base64 in server memory.
+4. The session ID is sent to the linked account's own chat while the link
+   socket is still open; the page is updated with delivery status only.
+5. On confirmed delivery the value is scrubbed from memory, the link socket
+   is closed and the temp folder deleted - your bot can connect with the
+   credentials without connection conflicts.
 
 ## Security notes
 
-- Session IDs are never logged and expire from memory (default 15 min).
-- Per-IP rate limits on starting/regenerating; a per-number lock prevents
-  duplicate pairing for the same WhatsApp account.
+- Session IDs are never logged, never sent to the browser (WhatsApp is the
+  only delivery channel), scrubbed from memory on confirmed delivery, and
+  expire from memory if never delivered (default 15 min).
+- Per-IP rate limits on starting/regenerating/retrying; a per-number lock
+  prevents duplicate pairing for the same WhatsApp account.
 - Strict CSP and security headers; JSON body capped at 4 KB.
-- Keep the deployment behind HTTPS - the copy button uses the async
-  clipboard API on secure contexts, with a fallback elsewhere.
+- Keep the deployment behind HTTPS.
 
 ## Technical reference study (Gifted-Session)
 

@@ -352,35 +352,36 @@ input#phone:focus {
 }
 .delivery-note.pending { color: var(--muted, #9AA4B2); border-color: var(--line); }
 .delivery-note.hidden { display: none; }
-.session-head {
+/* ---------- delivery status / success cards ---------- */
+.success-mark {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-.session-head h2 { margin: 0; font-size: 17px; }
-.pill-note {
-  font-size: 12px;
-  font-weight: 700;
+  justify-content: center;
+  margin: 2px auto 14px;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.45);
   color: var(--green);
-  white-space: nowrap;
 }
-.session-value {
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  padding: 14px;
-  max-height: 130px;
-  overflow: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--cyan-bright);
-  word-break: break-all;
-  user-select: all;
-  margin-bottom: 12px;
+.success-mark svg { width: 26px; height: 26px; }
+#success-heading {
+  margin: 0 0 8px;
+  font-size: 15px;
+  letter-spacing: 0.07em;
+  text-align: center;
+  color: var(--green);
 }
+.success-text {
+  margin: 0;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+#delivery-heading { margin: 0 0 10px; font-size: 17px; text-align: center; }
+#btn-retry-delivery { margin-top: 12px; width: 100%; }
 
 /* ---------- footer ---------- */
 .site-footer {

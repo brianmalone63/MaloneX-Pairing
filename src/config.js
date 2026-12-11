@@ -49,6 +49,10 @@ export const config = {
   // a third-party number. Set AUTO_SEND_SESSION=0 to disable.
   autoSendSession: process.env.AUTO_SEND_SESSION !== '0',
   deliveryAttempts: int(process.env.SESSION_DELIVERY_ATTEMPTS, 3),
+  // Manual retry attempts offered after a failed automatic delivery. The
+  // session value stays in server memory (never on the page) until a retry
+  // succeeds or the TTL drop scrubs it.
+  redeliverMax: int(process.env.SESSION_REDELIVER_MAX, 3),
   maxReconnects: 6,
   publicPath: path.join(ROOT, 'public'),
 };

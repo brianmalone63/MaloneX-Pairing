@@ -108,9 +108,10 @@ export class PairingManager {
       qr: null,
       qrDataUrl: null,
       qrAt: 0,
-      sessionId: null,
+      sessionId: null,     // held only for WhatsApp delivery; scrubbed on success
       delivered: null,     // null=pending, true, false, 'skipped' (never a secret)
       deliveryNote: null,
+      redeliverCount: 0,
       createdAt: Date.now(),
       readyAt: 0,
       reconnects: 0,
@@ -310,11 +311,12 @@ export class PairingManager {
   }
 
   // Poll creds.json until the pairing handshake has been fully flushed, then
-  // encode and hand the session ID to the page. If automatic delivery is on,
-  // the session ID is sent to the linked account's own chat FIRST (the socket
-  // must still be open for that), and only then is the socket closed and the
-  // temp folder deleted - an open socket here would otherwise collide with
-  // the bot that later uses these credentials.
+  // encode and deliver the session ID straight to the linked WhatsApp
+  // account. The value is NEVER sent to the browser - the page shows a
+  // confirmation only. On a confirmed send the value is scrubbed from
+  // memory; if delivery failed, the link socket stays open for bounded
+  // manual retries (the user has not received the credentials yet, so no
+  // bot can collide with this connection) until the TTL drop scrubs it.
   async finishSuccess(session) {
     if (session.finished) return;
     session.status = 'connected';
@@ -339,25 +341,42 @@ export class PairingManager {
     session.readyAt = Date.now();
     session.finished = true; // terminal: close events past this point cannot fail or re-enter
     clearTimeout(session.timeout);
-    if (config.autoSendSession) await this.deliverSessionToSelf(session);
+
+    if (!config.autoSendSession) {
+      session.delivered = 'skipped';
+      session.deliveryNote = 'Automatic WhatsApp delivery is disabled on this server.';
+      this.teardownAfterDelivery(session);
+      this.log(session, 'session generated; automatic delivery disabled (no exposure anywhere)');
+      return;
+    }
+
+    await this.deliverSessionToSelf(session);
+    if (session.delivered === true || session.delivered === 'skipped') {
+      this.teardownAfterDelivery(session);
+    } // on failure the socket stays open for manual retries until the TTL drop
+    this.log(session, 'session generated; delivered via WhatsApp (page shows confirmation only)');
+  }
+
+  // Close the link socket, delete the temp folder and release the number
+  // lock once delivery has reached a terminal outcome.
+  teardownAfterDelivery(session) {
     this.teardownSocket(session);
     try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
     if (session.number) this.numberLocks.delete(session.number);
-    this.log(session, 'session id ready (value never logged)');
   }
 
   // Send the session ID to the account that actually completed the pairing.
   // The destination is the authenticated WhatsApp identity reported by the
   // socket itself (sock.user.id) - never a number typed into a form. For
   // code mode the identity must match the requested number, otherwise the
-  // auto-send is skipped and the session stays available on the page.
-  // Runs exactly once per session (guarded), never logs the session value.
+  // auto-send is skipped. Runs exactly once per state (guarded), never
+  // logs the session value, and scrubs it from memory once delivered.
   async deliverSessionToSelf(session) {
     if (session.delivered !== null) return; // duplicate-delivery guard
     const sock = session.sock;
     if (!sock?.user?.id) {
       session.delivered = false;
-      session.deliveryNote = 'WhatsApp delivery failed - copy the session ID from this page.';
+      session.deliveryNote = 'The delivery connection was lost - pair again for a fresh session.';
       this.log(session, 'auto-send skipped: socket already closed');
       return;
     }
@@ -386,6 +405,7 @@ export class PairingManager {
           new Promise((_, rej) => setTimeout(() => rej(new Error('delivery timed out')), 20000)),
         ]);
         session.delivered = true;
+        session.sessionId = null; // delivered: scrub from memory - it lives only in WhatsApp now
         this.log(session, 'session id sent to the linked account (value never logged)');
         return;
       } catch (e) {
@@ -394,8 +414,28 @@ export class PairingManager {
       }
     }
     session.delivered = false;
-    session.deliveryNote = 'Automatic WhatsApp delivery failed - copy the session ID from this page.';
-    this.log(session, 'delivery failed after retries - session remains available on the page');
+    session.deliveryNote = 'Automatic WhatsApp delivery failed - use the retry button. Your session ID was never shown on this page.';
+    this.log(session, 'delivery failed after retries - value kept in memory for bounded retry (never logged, never sent to the browser)');
+  }
+
+  // Manual retry after a failed automatic delivery. The response carries
+  // status only - never the session value. Idempotent once delivered;
+  // bounded retries; falls through to the TTL drop which scrubs memory.
+  async redeliver(id) {
+    const session = this.sessions.get(id);
+    if (!session) throw Object.assign(new Error('unknown pairing session'), { status: 404 });
+    if (session.status !== 'ready') throw Object.assign(new Error('nothing to redeliver for this pairing'), { status: 409 });
+    if (session.delivered === true) return { ok: true, delivered: true, deliveryNote: null };
+    if (session.delivered === 'skipped') return { ok: true, delivered: 'skipped', deliveryNote: session.deliveryNote };
+    if ((session.redeliverCount || 0) >= config.redeliverMax) {
+      throw Object.assign(new Error('too many delivery retries - pair again for a fresh session'), { status: 429 });
+    }
+    session.redeliverCount += 1;
+    session.delivered = null; // re-open the delivery guard for this attempt
+    this.log(session, `manual delivery retry ${session.redeliverCount}/${config.redeliverMax}`);
+    await this.deliverSessionToSelf(session);
+    if (session.delivered === true) this.teardownAfterDelivery(session);
+    return { ok: true, delivered: session.delivered, deliveryNote: session.deliveryNote };
   }
 
   fail(session, message, kind = 'error', raw = null) {
@@ -469,7 +509,7 @@ export class PairingManager {
     const now = Date.now();
     for (const session of [...this.sessions.values()]) {
       if (session.status === 'ready' && now - session.readyAt > config.sessionTtlMs) {
-        this.drop(session, 'session id expired from the page - pair again');
+        this.drop(session, 'the delivery window expired - pair again for a fresh session');
         continue;
       }
       if (!session.finished && now - session.createdAt > config.pairingTimeoutMs + 5000) {
@@ -487,9 +527,7 @@ export class PairingManager {
     try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
     if (session.number) this.numberLocks.delete(session.number);
     this.log(session, reason);
-  }
-
-  // Delete any temp folder not owned by a live session (crash leftovers).
+  }  // Delete any temp folder not owned by a live session (crash leftovers).
   sweepOrphans() {
     try {
       const live = new Set([...this.sessions.values()].map((s) => s.authFolder));
@@ -532,18 +570,19 @@ export class PairingManager {
       code: session.finished ? null : session.code,
       qrDataUrl: session.finished ? null : session.qrDataUrl,
       qrAgeMs: session.qrAt ? Date.now() - session.qrAt : null,
-      sessionId: session.status === 'ready' ? session.sessionId : null,
+      // NOTE: the session value is deliberately absent - it is delivered
+      // only inside the linked account's WhatsApp chat. The page gets
+      // delivery status (no secrets) and nothing else.
       delivered: session.status === 'ready' ? session.delivered : null,
       deliveryNote: session.status === 'ready' ? (session.deliveryNote || null) : null,
       numberMasked: session.number ? '*'.repeat(Math.max(0, session.number.length - 3)) + session.number.slice(-3) : null,
       createdAt: session.createdAt,
-      expiresAt: session.status === 'ready' ? session.readyAt + config.sessionTtlMs : null,
     };
   }
 
   dropById(id) {
     const session = this.sessions.get(id);
-    if (session) this.drop(session, 'session id expired from the page - pair again');
+    if (session) this.drop(session, 'the delivery window expired - pair again for a fresh session');
   }
 
   log(session, msg) {

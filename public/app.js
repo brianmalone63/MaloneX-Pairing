@@ -1,8 +1,9 @@
 // MaloneX Pairing - frontend controller.
 // Polls the pairing session every 2s; UI states: idle / connecting / waiting
 // (code or QR) / connected / ready / failed / expired. No dependencies.
-// Transient network errors are tolerated (mobile data) - only several
-// consecutive failures stop the session.
+// The session ID itself never reaches the browser: the page shows delivery
+// status and a success confirmation only. Transient network errors are
+// tolerated (mobile data) - only several consecutive failures stop polling.
 (() => {
   'use strict';
 
@@ -17,9 +18,8 @@
     codeBox: $('code-box'), codeText: $('code-text'),
     btnCopyCode: $('btn-copy-code'),
     qrBox: $('qr-box'), qrImg: $('qr-img'),
-    sessionCard: $('session-card'), sessionId: $('session-id'),
-    sessionExpiry: $('session-expiry'), btnCopySession: $('btn-copy-session'),
-    deliveryNote: $('delivery-note'),
+    successCard: $('success-card'), deliveryCard: $('delivery-card'),
+    deliveryNote: $('delivery-note'), retryBtn: $('btn-retry-delivery'),
     steps: $('steps'), year: $('year'),
   };
 
@@ -132,43 +132,15 @@
 
   const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
 
-  // ---------- session countdown ----------
-  // Polling stops once the session ID is ready, so the remaining time is
-  // tracked locally; when it runs out the UI flips to the expired state.
-  let expiryTimer = null;
-  const stopCountdown = () => { if (expiryTimer) { clearInterval(expiryTimer); expiryTimer = null; } };
-  const formatExpiry = (msLeft) => {
-    const min = Math.floor(msLeft / 60000);
-    const sec = Math.floor((msLeft % 60000) / 1000);
-    return min > 0 ? `${min} min ${String(sec).padStart(2, '0')}s left` : `${sec}s left`;
-  };
-  const expireSessionUi = () => {
-    stopCountdown();
-    els.sessionCard.classList.add('hidden');
-    els.sessionId.textContent = '';
-    setStatus('expired');
-    showMsg('The session ID expired from the page - pair again to get a new one.');
-  };
-  const startCountdown = (expiresAt) => {
-    stopCountdown();
-    if (!expiresAt) { els.sessionExpiry.textContent = ''; return; }
-    const render = () => {
-      const left = expiresAt - Date.now();
-      if (left <= 0) { expireSessionUi(); return; }
-      els.sessionExpiry.textContent = formatExpiry(left);
-    };
-    render();
-    expiryTimer = setInterval(render, 1000);
-  };
-
   const resetUi = () => {
     stopPolling();
-    stopCountdown();
     pollFailures = 0;
     readyPolls = 0;
     els.codeBox.classList.add('hidden');
     els.qrBox.classList.add('hidden');
-    els.sessionCard.classList.add('hidden');
+    els.successCard.classList.add('hidden');
+    els.deliveryCard.classList.add('hidden');
+    els.retryBtn.classList.add('hidden');
     hideDelivery();
     hideMsg();
     setStatus('idle');
@@ -281,23 +253,32 @@
         setBusy(false);
         els.codeBox.classList.add('hidden');
         els.qrBox.classList.add('hidden');
-        els.sessionCard.classList.remove('hidden');
-        els.sessionId.textContent = data.sessionId || '';
-        startCountdown(data.expiresAt);
-        showMsg('Session ID generated. Copy it into your MaloneX SESSION environment variable.', true);
-        // Delivery verdict arrives a few seconds after the session is ready;
-        // keep polling until the flag settles (capped at ~90s).
+        // The session ID itself never reaches the browser. On confirmed
+        // delivery: clean success card. Otherwise: honest status + retry.
         if (data.delivered === true) {
-          showDelivery('Session ID successfully sent to your WhatsApp.', 'ok');
+          els.deliveryCard.classList.add('hidden');
+          els.successCard.classList.remove('hidden');
+          hideDelivery();
+          els.status.textContent = 'Delivered';
+          showMsg('Check your WhatsApp for the session ID.', true);
           stopPolling();
         } else if (data.delivered === false || data.delivered === 'skipped') {
-          showDelivery(data.deliveryNote || 'Automatic WhatsApp delivery failed - copy the session ID from this page.', 'warn');
+          els.successCard.classList.add('hidden');
+          els.deliveryCard.classList.remove('hidden');
+          els.status.textContent = 'Sending to WhatsApp';
+          els.retryBtn.classList.toggle('hidden', data.delivered === 'skipped');
+          showDelivery(data.deliveryNote || 'Automatic WhatsApp delivery failed - use the retry button.', 'warn');
           stopPolling();
         } else {
           readyPolls++;
-          showDelivery('Sending the session ID to your WhatsApp...', 'pending');
-          if (readyPolls > 45) {
-            showDelivery('Delivery status unknown - copy the session ID from this page.', 'warn');
+          els.successCard.classList.add('hidden');
+          els.deliveryCard.classList.remove('hidden');
+          els.retryBtn.classList.add('hidden');
+          els.status.textContent = 'Sending to WhatsApp';
+          showDelivery('Sending your session ID to your WhatsApp...', 'pending');
+          if (readyPolls > 45) { // ~90s without a verdict: offer the retry path
+            els.retryBtn.classList.remove('hidden');
+            showDelivery('Delivery is taking unusually long - try again, or pair afresh.', 'warn');
             stopPolling();
           }
         }
@@ -307,7 +288,6 @@
       case 'failed':
         setStatus('failed');
         stopPolling();
-        stopCountdown();
         setBusy(false);
         showMsg(data.error || 'Pairing failed - start again.');
         break;
@@ -315,11 +295,10 @@
       case 'expired':
         setStatus('expired');
         stopPolling();
-        stopCountdown();
         setBusy(false);
-        els.sessionCard.classList.add('hidden');
-        els.sessionId.textContent = '';
-        showMsg(data.error || 'The session ID expired from the page - pair again.');
+        els.successCard.classList.add('hidden');
+        els.deliveryCard.classList.add('hidden');
+        showMsg(data.error || 'The delivery window expired - pair again for a fresh session.');
         break;
 
       default:
@@ -327,12 +306,38 @@
     }
   }
 
-  // ---------- copy buttons ----------
+  // ---------- manual delivery retry ----------
+  // Asks the server to resend the session to the linked account. The
+  // response carries status only - the session value is never sent here.
+  els.retryBtn.addEventListener('click', async () => {
+    if (!sessionId || els.retryBtn.disabled) return;
+    els.retryBtn.disabled = true;
+    els.retryBtn.textContent = 'Retrying...';
+    try {
+      const res = await fetch(`/api/pair/${sessionId}/redeliver`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not retry delivery');
+      if (data.delivered === true) {
+        els.deliveryCard.classList.add('hidden');
+        els.successCard.classList.remove('hidden');
+        els.status.textContent = 'Delivered';
+        hideDelivery();
+        showMsg('Check your WhatsApp for the session ID.', true);
+      } else {
+        els.retryBtn.classList.toggle('hidden', data.delivered === 'skipped');
+        showDelivery(data.deliveryNote || 'Delivery failed - try again.', 'warn');
+      }
+    } catch (e) {
+      showDelivery(e.message || 'Could not reach the server - try again.', 'warn');
+    } finally {
+      els.retryBtn.disabled = false;
+      els.retryBtn.textContent = 'Retry delivery';
+    }
+  });
+
+  // ---------- copy button ----------
   els.btnCopyCode.addEventListener('click', () => {
     const raw = els.codeText.textContent.replace(/-/g, '').replace(/·/g, '');
     if (raw) copy(raw, els.btnCopyCode);
-  });
-  els.btnCopySession.addEventListener('click', () => {
-    if (els.sessionId.textContent) copy(els.sessionId.textContent, els.btnCopySession);
   });
 })();
