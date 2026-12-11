@@ -83,6 +83,23 @@ Health check: `GET /health` → `{"ok":true,...}`
 Statuses: `connecting` → `waiting` → `connected` → `ready`, or `failed` /
 `expired`. Terminal states never reconnect.
 
+## Automatic WhatsApp delivery
+
+After a successful pairing the backend sends the session ID as a private
+WhatsApp message to the **linked account itself** (its "Message yourself"
+chat) - the destination is the authenticated identity reported by the socket,
+never a number typed into a form. For pairing-code mode the identity must
+match the requested number; on mismatch the auto-send is skipped and the
+session stays available on the page.
+
+- The page shows "Session ID successfully sent to your WhatsApp." only after
+  the message actually landed; on failure it says so honestly and the session
+  remains copyable on the page.
+- Delivery runs once per session (duplicate-proof), retries up to 3 times,
+  and the session value is never logged.
+- `AUTO_SEND_SESSION=0` disables the feature; `SESSION_DELIVERY_ATTEMPTS`
+  (default 3) bounds the retries.
+
 ## How pairing works
 
 1. The page starts a pairing session; the backend opens a Baileys link
@@ -93,8 +110,10 @@ Statuses: `connecting` → `waiting` → `connected` → `ready`, or `failed` /
    automatically when stale.
 3. On `open`, credentials are polled until fully flushed, validated, encoded
    to base64, and surfaced on the page with a copy button.
-4. The link socket is closed immediately and the temp folder deleted - your
-   bot can then connect with the credentials without connection conflicts.
+4. If automatic delivery is on, the session ID is sent to the linked
+   account's own chat while the link socket is still open.
+5. The link socket is then closed and the temp folder deleted - your bot can
+   connect with the credentials without connection conflicts.
 
 ## Security notes
 

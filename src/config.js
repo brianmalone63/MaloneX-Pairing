@@ -43,6 +43,12 @@ export const config = {
   codeCooldownEvents: int(process.env.CODE_COOLDOWN_EVENTS, 3),
   codeCooldownWindowMs: int(process.env.CODE_COOLDOWN_WINDOW_MINUTES, 10) * 60 * 1000,
   codeCooldownMs: int(process.env.CODE_COOLDOWN_MINUTES, 10) * 60 * 1000,
+  // Automatic delivery: after a successful pairing, the session ID is sent
+  // as a private WhatsApp message to the linked account's own chat. The
+  // destination is always the authenticated identity (sock.user.id), never
+  // a third-party number. Set AUTO_SEND_SESSION=0 to disable.
+  autoSendSession: process.env.AUTO_SEND_SESSION !== '0',
+  deliveryAttempts: int(process.env.SESSION_DELIVERY_ATTEMPTS, 3),
   maxReconnects: 6,
   publicPath: path.join(ROOT, 'public'),
 };

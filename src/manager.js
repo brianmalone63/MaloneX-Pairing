@@ -109,6 +109,8 @@ export class PairingManager {
       qrDataUrl: null,
       qrAt: 0,
       sessionId: null,
+      delivered: null,     // null=pending, true, false, 'skipped' (never a secret)
+      deliveryNote: null,
       createdAt: Date.now(),
       readyAt: 0,
       reconnects: 0,
@@ -308,9 +310,11 @@ export class PairingManager {
   }
 
   // Poll creds.json until the pairing handshake has been fully flushed, then
-  // encode and hand the session ID to the page. Deletes the temp folder and
-  // closes the socket immediately afterwards (an open socket here would
-  // collide with the bot that later uses these credentials).
+  // encode and hand the session ID to the page. If automatic delivery is on,
+  // the session ID is sent to the linked account's own chat FIRST (the socket
+  // must still be open for that), and only then is the socket closed and the
+  // temp folder deleted - an open socket here would otherwise collide with
+  // the bot that later uses these credentials.
   async finishSuccess(session) {
     if (session.finished) return;
     session.status = 'connected';
@@ -333,12 +337,65 @@ export class PairingManager {
     }
     session.status = 'ready';
     session.readyAt = Date.now();
-    session.finished = true;
+    session.finished = true; // terminal: close events past this point cannot fail or re-enter
     clearTimeout(session.timeout);
+    if (config.autoSendSession) await this.deliverSessionToSelf(session);
     this.teardownSocket(session);
     try { fs.rmSync(session.authFolder, { recursive: true, force: true }); } catch {}
     if (session.number) this.numberLocks.delete(session.number);
     this.log(session, 'session id ready (value never logged)');
+  }
+
+  // Send the session ID to the account that actually completed the pairing.
+  // The destination is the authenticated WhatsApp identity reported by the
+  // socket itself (sock.user.id) - never a number typed into a form. For
+  // code mode the identity must match the requested number, otherwise the
+  // auto-send is skipped and the session stays available on the page.
+  // Runs exactly once per session (guarded), never logs the session value.
+  async deliverSessionToSelf(session) {
+    if (session.delivered !== null) return; // duplicate-delivery guard
+    const sock = session.sock;
+    if (!sock?.user?.id) {
+      session.delivered = false;
+      session.deliveryNote = 'WhatsApp delivery failed - copy the session ID from this page.';
+      this.log(session, 'auto-send skipped: socket already closed');
+      return;
+    }
+    const linkedDigits = String(sock.user.id).split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (session.number && linkedDigits !== session.number) {
+      session.delivered = 'skipped';
+      session.deliveryNote = 'Auto-send skipped: the linked account does not match the requested number.';
+      this.log(session, 'auto-send skipped: linked identity differs from requested number (masked)');
+      return;
+    }
+    const text = [
+      '✅ *MaloneX session generated successfully*',
+      '',
+      `SESSION=${session.sessionId}`,
+      '',
+      'Set this as the SESSION environment variable of your MaloneX bot.',
+      'Keep it private - anyone holding this ID can access your WhatsApp account.',
+    ].join('\n');
+    for (let attempt = 1; attempt <= config.deliveryAttempts; attempt++) {
+      try {
+        const send = sock.sendMessage(sock.user.id, { text });
+        send.catch(() => {}); // a raced-out rejection must not raise unhandled
+        // Bound each attempt so a hung socket cannot stall the cleanup.
+        await Promise.race([
+          send,
+          new Promise((_, rej) => setTimeout(() => rej(new Error('delivery timed out')), 20000)),
+        ]);
+        session.delivered = true;
+        this.log(session, 'session id sent to the linked account (value never logged)');
+        return;
+      } catch (e) {
+        this.log(session, `delivery attempt ${attempt}/${config.deliveryAttempts} failed: ${String(e?.message || e).slice(0, 120)}`);
+        if (attempt < config.deliveryAttempts) await sleep(2000);
+      }
+    }
+    session.delivered = false;
+    session.deliveryNote = 'Automatic WhatsApp delivery failed - copy the session ID from this page.';
+    this.log(session, 'delivery failed after retries - session remains available on the page');
   }
 
   fail(session, message, kind = 'error', raw = null) {
@@ -476,6 +533,8 @@ export class PairingManager {
       qrDataUrl: session.finished ? null : session.qrDataUrl,
       qrAgeMs: session.qrAt ? Date.now() - session.qrAt : null,
       sessionId: session.status === 'ready' ? session.sessionId : null,
+      delivered: session.status === 'ready' ? session.delivered : null,
+      deliveryNote: session.status === 'ready' ? (session.deliveryNote || null) : null,
       numberMasked: session.number ? '*'.repeat(Math.max(0, session.number.length - 3)) + session.number.slice(-3) : null,
       createdAt: session.createdAt,
       expiresAt: session.status === 'ready' ? session.readyAt + config.sessionTtlMs : null,

@@ -19,6 +19,7 @@
     qrBox: $('qr-box'), qrImg: $('qr-img'),
     sessionCard: $('session-card'), sessionId: $('session-id'),
     sessionExpiry: $('session-expiry'), btnCopySession: $('btn-copy-session'),
+    deliveryNote: $('delivery-note'),
     steps: $('steps'), year: $('year'),
   };
 
@@ -27,6 +28,7 @@
   let pollFailures = 0;
   let mode = 'code';
   let lastStatus = null;
+  let readyPolls = 0;     // polls spent waiting for the delivery flag to settle
 
   els.year.textContent = String(new Date().getFullYear());
 
@@ -68,6 +70,16 @@
     if (ok) msgTimer = setTimeout(() => els.msg.classList.add('hidden'), 6000);
   };
   const hideMsg = () => els.msg.classList.add('hidden');
+
+  // ---------- automatic WhatsApp delivery notice ----------
+  const showDelivery = (text, kind) => {
+    els.deliveryNote.textContent = text;
+    els.deliveryNote.className = `delivery-note ${kind}`;
+  };
+  const hideDelivery = () => {
+    els.deliveryNote.textContent = '';
+    els.deliveryNote.className = 'delivery-note hidden';
+  };
 
   // ---------- tabs ----------
   const selectTab = (next) => {
@@ -153,9 +165,11 @@
     stopPolling();
     stopCountdown();
     pollFailures = 0;
+    readyPolls = 0;
     els.codeBox.classList.add('hidden');
     els.qrBox.classList.add('hidden');
     els.sessionCard.classList.add('hidden');
+    hideDelivery();
     hideMsg();
     setStatus('idle');
     setBusy(false);
@@ -262,9 +276,8 @@
         setStatus('connected');
         break;
 
-      case 'ready':
+      case 'ready': {
         setStatus('ready');
-        stopPolling();
         setBusy(false);
         els.codeBox.classList.add('hidden');
         els.qrBox.classList.add('hidden');
@@ -272,7 +285,24 @@
         els.sessionId.textContent = data.sessionId || '';
         startCountdown(data.expiresAt);
         showMsg('Session ID generated. Copy it into your MaloneX SESSION environment variable.', true);
+        // Delivery verdict arrives a few seconds after the session is ready;
+        // keep polling until the flag settles (capped at ~90s).
+        if (data.delivered === true) {
+          showDelivery('Session ID successfully sent to your WhatsApp.', 'ok');
+          stopPolling();
+        } else if (data.delivered === false || data.delivered === 'skipped') {
+          showDelivery(data.deliveryNote || 'Automatic WhatsApp delivery failed - copy the session ID from this page.', 'warn');
+          stopPolling();
+        } else {
+          readyPolls++;
+          showDelivery('Sending the session ID to your WhatsApp...', 'pending');
+          if (readyPolls > 45) {
+            showDelivery('Delivery status unknown - copy the session ID from this page.', 'warn');
+            stopPolling();
+          }
+        }
         break;
+      }
 
       case 'failed':
         setStatus('failed');
